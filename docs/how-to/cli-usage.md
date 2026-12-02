@@ -292,7 +292,11 @@ ether mcp --transport sse --port 8000
 
 ## 10. Chained Tool Pipeline DAGs (`ether pipeline`)
 
-Execute multi-stage tool reconnaissance pipelines where normalized findings from one adapter automatically feed as typed targets into downstream adapters (enforcing `GatePolicy` preflight validation and persisting findings when `--session` is provided):
+Pipeline stages pass normalized findings downstream as typed targets. Ether validates the seed target and each downstream target, then checks the stage's flags before the adapter runs. Use `target` and `flags` for pipeline inputs. Additional parameters must be declared in the tool manifest's `[input].pipeline_params` list.
+
+SAFE pipelines enforce the configured engagement scope. CLI, SDK, and MCP pipeline entry points supply the stage validator. Python callers using `PipelineEngine` directly must supply one for SAFE execution.
+
+Pass `--session` to persist findings in a specific session:
 
 ```bash
 # Chain subdomain discovery -> DNS resolution -> HTTP surface probing
