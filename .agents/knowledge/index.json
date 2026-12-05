@@ -1,0 +1,25 @@
+{
+  "domains": {
+    "security": {
+      "path": ".agents/knowledge/security.md",
+      "keywords": [
+        "security"
+      ],
+      "file_patterns": [
+        "src/security/**",
+        "**/security/**"
+      ]
+    },
+    "storage": {
+      "path": ".agents/knowledge/storage.md",
+      "keywords": [
+        "storage"
+      ],
+      "file_patterns": [
+        "src/storage/**",
+        "**/storage/**"
+      ]
+    }
+  },
+  "anti_patterns": []
+}
