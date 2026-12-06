@@ -45,7 +45,7 @@
       "manifest_sha256": "9ec4dd5ca7974c254af3ed910187b622d3507049df62e3dedc31ce96e9391951"
     },
     "http_probe": {
-      "adapter_sha256": "0357ae5b32c6eeed17811d4a19e68664155f4178845c0ea8fd32a11cfabc4185",
+      "adapter_sha256": "146990bf5e66eda3a3dc34b38294384c0085f1bf3cc175e5ee86b44565ce65fb",
       "manifest_sha256": "cc49767d4c92831567f2f315f60e70c172e808abda4cdae28f1c60eb306b52ef"
     },
     "hydra": {

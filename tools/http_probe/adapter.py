@@ -10,6 +10,7 @@ from ether.common import sanitize_untrusted_output
 from ether.common.context import ExecutionContext
 from ether.common.exceptions import PolicyViolationError
 from ether.common.scope import ScopeValidator
+from ether.common.secure_memory import sanitize_text_secrets
 from ether.registry.adapter import ToolAdapter
 from ether.schemas.base import BaseFinding
 from ether.schemas.network import NetworkHost, NetworkService, TLSCertificate
@@ -148,7 +149,7 @@ class HTTPProbeAdapter(ToolAdapter):
                         )
                         raise PolicyViolationError(msg)
 
-        await context.spool_line(f"[*] Probing {url} (timeout={timeout_sec}s)...")
+        await context.spool_line(f"[*] Probing {url} (timeout={timeout_sec}s)...\n")
 
         parsed_url = urllib.parse.urlparse(url)
         hostname = parsed_url.hostname or ""
@@ -226,7 +227,12 @@ class HTTPProbeAdapter(ToolAdapter):
                 return
 
             status = response.status_code
-            headers = dict(response.headers)
+            headers = {
+                name: "[REDACTED]"
+                if name in {"authorization", "proxy-authorization", "cookie", "set-cookie"}
+                else sanitize_text_secrets(value)
+                for name, value in response.headers.items()
+            }
             server = headers.get("server", "").strip()
             x_powered = headers.get("x-powered-by", "").strip()
             body_preview = (
@@ -239,9 +245,9 @@ class HTTPProbeAdapter(ToolAdapter):
             else:
                 redirect_location = None
 
-            await context.spool_line(f"[+] HTTP {status} {response.reason_phrase} - {url}")
+            await context.spool_line(f"[+] HTTP {status} {response.reason_phrase} - {url}\n")
             for h_name, h_val in headers.items():
-                await context.spool_line(f"    {h_name}: {h_val}")
+                await context.spool_line(f"    {h_name}: {h_val}\n")
 
             # Extract <title>
             title: Optional[str] = None
@@ -250,7 +256,7 @@ class HTTPProbeAdapter(ToolAdapter):
             )
             if title_match:
                 title = title_match.group(1).strip()
-                await context.spool_line(f"[+] Page Title: {title}")
+                await context.spool_line(f"[+] Page Title: {title}\n")
 
             # 5. Extract Favicon hash
             favicon_hash: Optional[str] = params.get("favicon_hash")
@@ -262,7 +268,7 @@ class HTTPProbeAdapter(ToolAdapter):
                     fav_resp = await client.get(favicon_url)
                     if fav_resp.status_code == 200 and fav_resp.content:
                         favicon_hash = hashlib.sha256(fav_resp.content).hexdigest()
-                        await context.spool_line(f"[+] Favicon Hash (SHA-256): {favicon_hash}")
+                        await context.spool_line(f"[+] Favicon Hash (SHA-256): {favicon_hash}\n")
                 except Exception:
                     pass
 
@@ -304,7 +310,8 @@ class HTTPProbeAdapter(ToolAdapter):
                 anchor_hash=endpoint_anchor,
                 body_preview=body_preview,
                 redirect_location=redirect_location,
-                tls_verified=verify_tls,
+                headers=headers,
+                tls_verified=verify_tls and scheme == "https" and response.url.scheme == "https",
             )
             yield endpoint
 
