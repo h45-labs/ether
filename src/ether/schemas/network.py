@@ -2,6 +2,7 @@
 
 from typing import ClassVar, Optional
 
+from ether.schemas import vocabulary as vocab
 from ether.schemas.base import BaseFinding, Relation
 
 
@@ -30,7 +31,7 @@ class NetworkHost(BaseFinding):
 class NetworkService(BaseFinding):
     """A listening port on a host. Child of network.host. Produced by nmap -sV."""
 
-    schema_type: str = "network.service"
+    schema_type: str = vocab.SERVICE
     pik_fields: ClassVar[list[str]] = ["host_ip", "port", "protocol"]
 
     @classmethod
@@ -70,7 +71,7 @@ class NetworkService(BaseFinding):
         return cls(
             pik=pik,
             parent=Relation(
-                target_type="network.host", target_pik={"ip": host_ip}, via="has_service"
+                target_type="network.host", target_pik={"ip": host_ip}, via=vocab.HAS_SERVICE
             ),
             data=data,
             anchor_hash=anchor_hash,

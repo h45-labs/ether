@@ -242,6 +242,10 @@ class CryptoEngine:
             "stderr",
             "error",
             "flags",
+            "authorized_args",
+            "requested_grant",
+            "mtls_fingerprint",
+            "client_ip",
             "command",
         }
 

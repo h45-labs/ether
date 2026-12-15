@@ -18,7 +18,7 @@ def test_legitimate_host_evaluation():
         },
     ]
     edges = [
-        {"source_id": "host_1", "target_id": "svc_80", "relation_type": "hosts"},
+        {"source_id": "host_1", "target_id": "svc_80", "relation_type": "has_service"},
     ]
 
     engine = GraphAnalyticsEngine(nodes, edges)
@@ -43,14 +43,14 @@ def test_honeypot_port_sprawl_detection():
             {
                 "id": svc_id,
                 "schema_type": "network.service",
-                "data": {"host_ip": "192.168.1.100", "port": p},
+                "data": {"port": p},
             }
         )
         edges.append(
             {
                 "source_id": "host_ghost",
                 "target_id": svc_id,
-                "relation_type": "hosts",
+                "relation_type": "has_service",
             }
         )
 
@@ -79,7 +79,7 @@ def test_honeypot_banner_signature_detection():
         },
     ]
     edges = [
-        {"source_id": "host_1", "target_id": "svc_2222", "relation_type": "hosts"},
+        {"source_id": "host_1", "target_id": "svc_2222", "relation_type": "has_service"},
     ]
 
     engine = GraphAnalyticsEngine(nodes, edges)

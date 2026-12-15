@@ -10,7 +10,8 @@ from ether.graph.store import GraphStore
 from ether.paths import atomic_create_file
 from ether.schemas.base import BaseFinding
 from ether.schemas.network import NetworkService
-from ether.schemas.web import WebEndpoint
+from ether.schemas.vulnerability import VulnerabilityFound
+from ether.schemas.web import WebEndpoint, WebVulnerability
 from tools.tcp_probe.adapter import TcpProbeAdapter
 
 
@@ -55,19 +56,18 @@ async def test_graphstore_deterministic_edge_wiring():
     # Upsert findings without explicit parent declarations
     svc = NetworkService.create(host_ip="10.0.0.5", port=443, protocol="tcp", service_name="https")
     ep = WebEndpoint.create(url="https://10.0.0.5:443/login", host_ip="10.0.0.5", port=443)
-    vuln = BaseFinding(
-        schema_type="vulnerability",
-        pik={"id": "CVE-2023-1234", "url": "https://10.0.0.5:443/login"},
-        data={"title": "Auth Bypass", "url": "https://10.0.0.5:443/login"},
+    vuln = WebVulnerability.create(ep.pik["url"], "fixture").model_copy(update={"parent": None})
+    generic = VulnerabilityFound.create("10.0.0.5", "fixture", port=443).model_copy(
+        update={"parent": None}
     )
 
-    await store.upsert_findings_batch(session_id, [svc, ep, vuln])
+    await store.upsert_findings_batch(session_id, [svc, ep, vuln, generic])
 
     edges = await store.get_all_edges(session_id)
     edge_types = [e["relation_type"] for e in edges]
     assert "has_service" in edge_types
     assert "hosts_endpoint" in edge_types
-    assert "has_vulnerability" in edge_types
+    assert edge_types.count("has_vulnerability") == 2
     await store.close()
 
 
@@ -105,3 +105,32 @@ def test_tcp_probe_adapter_validation():
         {"port": 22},
     )
     assert cmd == ["tcp_probe", "1.2.3.4:22"]
+
+
+@pytest.mark.asyncio
+async def test_parentless_services_group_by_stored_edges_alone():
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        _, session_id = await store.get_or_create_default_session()
+        services = [
+            NetworkService.create(host_ip="192.0.2.1", port=port, protocol="tcp").model_copy(
+                update={"parent": None}
+            )
+            for port in range(1, 101)
+        ]
+        await store.upsert_findings_batch(session_id, services)
+        edges = await store.get_all_edges(session_id)
+        assert len(edges) == 100
+        assert {edge["relation_type"] for edge in edges} == {"hosts_service"}
+        nodes = [
+            {key: row[key] for key in ("id", "schema_type")}
+            for row in await store.get_all_nodes(session_id)
+        ]
+        host = edges[0]["source_id"]
+        duplicate = dict(edges[0], relation_type="has_service")
+        beliefs = GraphAnalyticsEngine(nodes, [*edges, duplicate]).evaluate_deception()
+        assert "excessive_open_ports:100" in beliefs[host]["indicators"]
+        assert not GraphAnalyticsEngine(nodes, edges[:-1]).evaluate_deception()[host]["is_honeypot"]
+    finally:
+        await store.close()

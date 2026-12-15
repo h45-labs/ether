@@ -10,6 +10,7 @@ from ether.graph.store import GraphStore
 from ether.registry.adapter import ToolAdapter
 from ether.registry.registry import ToolRegistry
 from ether.schemas.network import NetworkHost, NetworkService
+from ether.schemas.power import CallerIdentity
 
 
 class MockReconAdapter(ToolAdapter):
@@ -269,6 +270,7 @@ async def test_supervised_execution_service_execute_pipeline(tmp_path):
     sess_id = await store.create_session(ws_id, "Sess")
 
     safe_service = SupervisedExecutionService(
+        default_caller=CallerIdentity.local_cli("fixture"),
         gateway=ActionGateway(registry=reg, store=store, policy=GatePolicy.SAFE),
         store=store,
     )
@@ -284,6 +286,7 @@ async def test_supervised_execution_service_execute_pipeline(tmp_path):
     assert blocked_res["error"] == "PreflightGateRejected"
 
     unrestricted_service = SupervisedExecutionService(
+        default_caller=CallerIdentity.local_cli("fixture"),
         gateway=ActionGateway(registry=reg, store=store, policy=GatePolicy.UNRESTRICTED),
         store=store,
     )
@@ -313,10 +316,11 @@ async def test_safe_pipeline_checks_downstream_scope(mock_registry, pipeline_sto
 
     store = pipeline_store
     gateway = ActionGateway(mock_registry, store=store, allowed_cidrs=["192.0.2.0/24"])
-    service = SupervisedExecutionService(gateway, store)
+    service = SupervisedExecutionService(gateway, store, default_caller=CallerIdentity.local_sdk())
     result = await service.execute_pipeline("mock_recon(target=192.0.2.1) | mock_port")
     assert result["error"] == "PreflightGateRejected"
-    assert "10.0.0." in result["message"]
+    assert "10.0.0." not in result["message"]
+    assert result["phase"] == "authorization"
 
 
 @pytest.mark.parametrize("flags", ["-oN x", "--script=x", "--config=x", "-iL x"])
@@ -326,7 +330,9 @@ async def test_safe_pipeline_rejects_blocked_flags(mock_registry, pipeline_store
     from ether.services.execution import SupervisedExecutionService
 
     store = pipeline_store
-    service = SupervisedExecutionService(ActionGateway(mock_registry, store=store), store)
+    service = SupervisedExecutionService(
+        ActionGateway(mock_registry, store=store), store, default_caller=CallerIdentity.local_sdk()
+    )
     result = await service.execute_pipeline(f"mock_recon(target=192.0.2.1, flags={flags})")
     assert result["error"] == "PreflightGateRejected"
 
@@ -339,14 +345,16 @@ async def test_safe_pipeline_allows_in_scope_chain_and_rejects_undeclared_params
     from ether.services.execution import SupervisedExecutionService
 
     gateway = ActionGateway(mock_registry, store=pipeline_store, allowed_cidrs=["10.0.0.0/8"])
-    service = SupervisedExecutionService(gateway, pipeline_store)
+    service = SupervisedExecutionService(
+        gateway, pipeline_store, default_caller=CallerIdentity.local_sdk()
+    )
 
     result = await service.execute_pipeline("mock_recon(target=10.0.0.10) | mock_port")
     assert result["total_findings"] == 3
 
     result = await service.execute_pipeline("mock_recon(target=10.0.0.10) | mock_port(extra=x)")
     assert result["error"] == "InvalidPipeline"
-    assert "Undeclared pipeline parameters" in result["message"]
+    assert result["code"] == "INVALID_ARGUMENT"
 
 
 @pytest.mark.asyncio
@@ -359,7 +367,7 @@ async def test_safe_scope_rejects_domain_resolution_before_probe(monkeypatch, pi
     from ether.common.exceptions import PolicyViolationError
     from ether.gateway.gate import ActionGateway, ActionValidationError
     from ether.schemas.dns import DomainInfo
-    from ether.schemas.power import ActionRequest
+    from ether.schemas.power import ActionRequest, CallerIdentity
     from tools.http_probe.adapter import HTTPProbeAdapter
     from tools.stealth_scan.adapter import StealthScanAdapter
 
@@ -379,7 +387,10 @@ async def test_safe_scope_rejects_domain_resolution_before_probe(monkeypatch, pi
     with pytest.raises(ActionValidationError, match="OUT_OF_SCOPE_CIDR"):
         await gateway.validate_action(
             ActionRequest(
-                session_id=UUID(session_id), tool_name="http_probe", target_entity_id=node_id
+                caller=CallerIdentity.local_cli("fixture"),
+                session_id=UUID(session_id),
+                tool_name="http_probe",
+                target_entity_id=node_id,
             )
         )
 

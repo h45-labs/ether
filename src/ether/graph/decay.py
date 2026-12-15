@@ -13,6 +13,11 @@ class TemporalDecayEngine:
     """Deterministically evaluates and reconciles temporal state decay for session graphs."""
 
     @staticmethod
+    def current_time() -> datetime:
+        """Use the same UTC clock for reconciliation and its replay event."""
+        return datetime.now(UTC)
+
+    @staticmethod
     async def reconcile_state_decay(
         db: aiosqlite.Connection,
         session_id: str,

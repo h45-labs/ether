@@ -305,7 +305,9 @@ async def test_graph_diff_when_another_store_seals_during_reconciliation(tmp_pat
 
         assert diff["status_breakdown"] == {"confirmed": 1, "flapping": 0, "stale": 0}
         assert await store.get_all_nodes(session_id, include_stale=True) == before
-        assert await store.get_event_log(session_id) == events
+        sealed_events = await store.get_event_log(session_id)
+        assert sealed_events[:-1] == events
+        assert sealed_events[-1]["schema_type"] == "system.session.closed"
     finally:
         await sealer.close()
         await store.close()

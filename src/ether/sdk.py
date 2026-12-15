@@ -12,6 +12,7 @@ from ether.graph.analytics import GraphAnalyticsEngine
 from ether.graph.store import GraphStore
 from ether.graph.telemetry import GraphTelemetryCompiler
 from ether.registry.registry import ToolRegistry
+from ether.schemas.power import CallerIdentity
 from ether.services.execution import SupervisedExecutionService
 
 
@@ -25,17 +26,20 @@ class Ether:
         gateway: ActionGateway,
         settings: EtherSettings,
         session_id: Optional[str] = None,
+        caller: Optional[CallerIdentity] = None,
     ) -> None:
         self.store = store
         self.registry = registry
         self.gateway = gateway
         self.settings = settings
         self.session_id = session_id
+        self.caller = caller or CallerIdentity.local_sdk()
         self.exec_session = gateway.create_session()
         self._service = SupervisedExecutionService(
             gateway=gateway,
             store=store,
             execution_session=self.exec_session,
+            default_caller=self.caller,
         )
 
     @classmethod
@@ -48,6 +52,7 @@ class Ether:
         tools_dir: Optional[str] = None,
         session_id: Optional[str] = None,
         settings: Optional[EtherSettings] = None,
+        caller: Optional[CallerIdentity] = None,
     ) -> AsyncIterator["Ether"]:
         """Open an initialized Ether SDK session with automatic resource cleanup."""
         cfg = settings or EtherSettings.load(data_dir=data_dir)
@@ -81,6 +86,7 @@ class Ether:
                 gateway=gw,
                 settings=cfg,
                 session_id=session_id,
+                caller=caller,
             )
         finally:
             await store.close()
@@ -109,6 +115,7 @@ class Ether:
         timeout_seconds: Optional[float] = None,
         include_raw: bool = False,
         session_id: Optional[str] = None,
+        caller: Optional[CallerIdentity] = None,
     ) -> Dict[str, Any]:
         """Execute a tool under supervision with optional profile and explicit flags."""
         timeout = (
@@ -125,17 +132,20 @@ class Ether:
             timeout_seconds=timeout,
             include_raw=include_raw,
             profile=profile,
+            caller=caller or self.caller,
         )
 
     async def pipeline(
         self,
         expression: str,
         session_id: Optional[str] = None,
+        caller: Optional[CallerIdentity] = None,
     ) -> Dict[str, Any]:
         """Execute a multi-stage chained pipeline expression."""
         return await self._service.execute_pipeline(
             expression=expression,
             session_id=session_id or self.session_id,
+            caller=caller or self.caller,
         )
 
     async def query(

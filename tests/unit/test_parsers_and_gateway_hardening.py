@@ -9,7 +9,7 @@ from ether.gateway.preflight import PreflightVerifier
 from ether.registry.target_inference import infer_target_finding
 from ether.schemas.base import BaseFinding
 from ether.schemas.network import NetworkService
-from ether.schemas.power import ActionRequest
+from ether.schemas.power import ActionRequest, CallerIdentity
 from tools.gobuster.adapter import GobusterAdapter
 from tools.imds_probe.adapter import ImdsProbeAdapter
 
@@ -70,6 +70,7 @@ async def test_action_gateway_flag_smuggling_rejection():
         registry=ToolRegistry(), policy=GatePolicy.SAFE, scope=EngagementScope(allow_loopback=False)
     )
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="nmap",
         params={"flags": "--target=169.254.169.254"},
@@ -78,6 +79,7 @@ async def test_action_gateway_flag_smuggling_rejection():
         await gateway.validate_action(action)
 
     action_metachar = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="nmap",
         params={"flags": "-p 80 | cat"},

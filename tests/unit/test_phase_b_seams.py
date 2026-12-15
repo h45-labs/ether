@@ -117,6 +117,7 @@ async def test_export_session_redacts_nested_event_values_and_opaque_text(tmp_pa
                 tool_name="fixture",
                 triggered_by=ActionSource.USER,
                 params={"nested": [{"Authorization": secret}], "flags": [secret]},
+                authorized_args=(secret,),
             ),
             {
                 "output": secret,

@@ -239,16 +239,17 @@ async def test_http_probe_redirect_to_metadata_blocked(adapter):
     ctx = ExecutionContext(
         action_id="act-test", session_id="sess-test", policy="safe", spool_fn=fake_spool
     )
-    target = WebEndpoint.create(url="http://scanme.nmap.org/redirect-meta")
+    target = WebEndpoint.create(url="http://192.0.2.10/redirect-meta")
+
+    requests = []
 
     def mock_handler(request):
-        if "redirect-meta" in str(request.url):
-            return httpx.Response(
-                302,
-                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
-                request=request,
-            )
-        return httpx.Response(200, text="metadata leaked", request=request)
+        requests.append(str(request.url))
+        return httpx.Response(
+            302,
+            headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+            request=request,
+        )
 
     mock_transport = httpx.MockTransport(mock_handler)
     with patch("ether.common.transport._PinnedPoolTransport", return_value=mock_transport):
@@ -256,6 +257,7 @@ async def test_http_probe_redirect_to_metadata_blocked(adapter):
             async for _ in adapter.execute_action(target, {}, ctx):
                 pass
 
+    assert requests == ["http://192.0.2.10/redirect-meta"]
     assert any("SSRF Redirect Defense Triggered" in l for l in spooled)
 
 
@@ -270,16 +272,17 @@ async def test_http_probe_redirect_to_loopback_blocked(adapter):
     ctx = ExecutionContext(
         action_id="act-test", session_id="sess-test", policy="safe", spool_fn=fake_spool
     )
-    target = WebEndpoint.create(url="http://scanme.nmap.org/redirect-local")
+    target = WebEndpoint.create(url="http://192.0.2.10/redirect-local")
+
+    requests = []
 
     def mock_handler(request):
-        if "redirect-local" in str(request.url):
-            return httpx.Response(
-                301,
-                headers={"Location": "http://127.0.0.1:8080/internal-status"},
-                request=request,
-            )
-        return httpx.Response(200, text="internal ok", request=request)
+        requests.append(str(request.url))
+        return httpx.Response(
+            301,
+            headers={"Location": "http://127.0.0.1:8080/internal-status"},
+            request=request,
+        )
 
     mock_transport = httpx.MockTransport(mock_handler)
     with patch("ether.common.transport._PinnedPoolTransport", return_value=mock_transport):
@@ -287,6 +290,7 @@ async def test_http_probe_redirect_to_loopback_blocked(adapter):
             async for _ in adapter.execute_action(target, {}, ctx):
                 pass
 
+    assert requests == ["http://192.0.2.10/redirect-local"]
     assert any("SSRF Redirect Defense Triggered" in l for l in spooled)
 
 
@@ -304,7 +308,7 @@ async def test_http_probe_redirect_allowed_unrestricted(adapter):
         policy="unrestricted",
         spool_fn=fake_spool,
     )
-    target = WebEndpoint.create(url="http://scanme.nmap.org/redirect-unrestricted")
+    target = WebEndpoint.create(url="http://192.0.2.10/redirect-unrestricted")
 
     def mock_handler(request):
         if "redirect-unrestricted" in str(request.url):

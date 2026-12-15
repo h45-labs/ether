@@ -1,9 +1,11 @@
 """ExecutionSession: Deep module encapsulating action execution, output spooling, and stream multiplexing."""
 
 import asyncio
+import logging
 import os
 import shlex
 import shutil
+import sqlite3
 import subprocess
 from collections import deque
 from contextlib import nullcontext
@@ -19,9 +21,12 @@ from typing import (
     List,
     Optional,
     Protocol,
+    Tuple,
     runtime_checkable,
 )
 from uuid import UUID
+
+logger = logging.getLogger(__name__)
 
 from ether.common.context import ExecutionContext
 from ether.common.forensic_log import ForensicLogManager, LogSpooler
@@ -169,12 +174,38 @@ class ExecutionCompleted(ExecutionEvent):
     status: JobStatusEnum = JobStatusEnum.DONE
     findings_count: int = 0
     duration_seconds: float = 0.0
+    exit_code: Optional[int] = None
+    persisted_findings_count: int = 0
+    parse_errors_count: int = 0
+    phase_outcomes: Optional[Dict[str, str]] = None
 
 
 @dataclass(frozen=True)
 class ExecutionFailed(ExecutionEvent):
     error: str = ""
     duration_seconds: float = 0.0
+    exit_code: Optional[int] = None
+    findings_count: int = 0
+    persisted_findings_count: int = 0
+    parse_errors_count: int = 0
+    phase_outcomes: Optional[Dict[str, str]] = None
+
+
+@dataclass(frozen=True)
+class ExecutionOutcomeReport:
+    """Terminal phase outcomes and persisted counts for an action execution."""
+
+    action_id: UUID
+    terminal_status: JobStatusEnum
+    process_outcome: str
+    capture_outcome: str
+    interpretation_outcome: str
+    persistence_outcome: str
+    findings_parsed: int = 0
+    findings_persisted: int = 0
+    parse_errors: int = 0
+    exit_code: Optional[int] = None
+    error: Optional[str] = None
 
 
 # --- Internal Adapters & Buffers ---
@@ -295,6 +326,9 @@ class ExecutionSession:
         self._session_cwd: Dict[str, str] = {}
         self.closed_job_ids: set[str] = set()
         self._job_spoolers: Dict[UUID, LogSpooler] = {}
+        self._cancelling_jobs: set[UUID] = set()
+        self._terminal_emitted: set[UUID] = set()
+        self._outcome_reports: Dict[UUID, ExecutionOutcomeReport] = {}
         self.dropped_events_count: int = 0
 
     @classmethod
@@ -342,8 +376,19 @@ class ExecutionSession:
         for listener in list(self._status_listeners):
             try:
                 listener(job)
-            except Exception:
-                pass
+            except (
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                LookupError,
+                OSError,
+            ) as exc:
+                logger.warning("Status listener failed for job %s: %s", job.job_id, exc)
+
+    def get_outcome_report(self, action_id: UUID) -> Optional[ExecutionOutcomeReport]:
+        """Return the terminal phase outcome report for an action, if completed."""
+        return self._outcome_reports.get(action_id)
 
     def get_job(self, action_id: UUID) -> Optional[JobStatus]:
         return self._active_jobs.get(action_id)
@@ -370,6 +415,9 @@ class ExecutionSession:
         """Remove a job from active in-memory tracking and record in closed_job_ids."""
         job = self._active_jobs.pop(action_id, None)
         self._job_actions.pop(action_id, None)
+        self._outcome_reports.pop(action_id, None)
+        self._terminal_emitted.discard(action_id)
+        self._cancelling_jobs.discard(action_id)
         self._job_buffers.pop(action_id, None)
         self._running_tasks.pop(action_id, None)
         self.closed_job_ids.add(str(action_id))
@@ -448,8 +496,8 @@ class ExecutionSession:
                 pass
         try:
             q.put_nowait(event)
-        except Exception:
-            pass
+        except asyncio.QueueFull:
+            logger.debug("Subscriber queue full; dropping event %s", type(event).__name__)
 
     async def subscribe(self, action_id: UUID) -> AsyncIterator[ExecutionEvent]:
         """Subscribe to live typed execution events for an action with backlog replay."""
@@ -465,9 +513,29 @@ class ExecutionSession:
 
         job = self.get_job(action_id)
         if job and job.status != JobStatusEnum.RUNNING:
+            report = self._outcome_reports.get(action_id)
+            phase_map = (
+                {
+                    "process": report.process_outcome,
+                    "capture": report.capture_outcome,
+                    "interpretation": report.interpretation_outcome,
+                    "persistence": report.persistence_outcome,
+                }
+                if report
+                else None
+            )
             if job.status == JobStatusEnum.DONE:
                 self._queue_put_with_backpressure(
-                    q, ExecutionCompleted(action_id=action_id, status=job.status)
+                    q,
+                    ExecutionCompleted(
+                        action_id=action_id,
+                        status=job.status,
+                        findings_count=report.findings_persisted if report else 0,
+                        exit_code=job.exit_code,
+                        persisted_findings_count=report.findings_persisted if report else 0,
+                        parse_errors_count=report.parse_errors if report else 0,
+                        phase_outcomes=phase_map,
+                    ),
                 )
             else:
                 self._queue_put_with_backpressure(
@@ -475,6 +543,11 @@ class ExecutionSession:
                     ExecutionFailed(
                         action_id=action_id,
                         error=job.error_snippet or "Failed",
+                        exit_code=job.exit_code,
+                        findings_count=report.findings_persisted if report else 0,
+                        persisted_findings_count=report.findings_persisted if report else 0,
+                        parse_errors_count=report.parse_errors if report else 0,
+                        phase_outcomes=phase_map,
                     ),
                 )
             self._queue_put_with_backpressure(q, None)
@@ -504,6 +577,13 @@ class ExecutionSession:
         on_complete: Optional[Callable[[], Any]] = None,
     ) -> UUID:
         """Dispatch an action request through preflight validation, disk spooling, and execution."""
+        # Snapshot nested params before the first await. Frozen models alone do not
+        # protect mutable argument lists from changes by the submitting caller.
+        action = action.model_copy(deep=True)
+        if action.caller is None or not action.caller.is_verified:
+            raise PermissionError("Missing verified caller identity.")
+        if action.is_explicit_shell and not action.caller.is_human_direct:
+            raise PermissionError("Shell requests require a verified direct human caller.")
         # 0. Session guard
         session_info = await self.store.get_session(str(action.session_id))
         if session_info and session_info.get("status") == "CLOSED":
@@ -520,28 +600,34 @@ class ExecutionSession:
 
                 pik = json.loads(node_data.get("pik_json") or "{}")
 
-        resolved_vars = self.gateway.resolve_entity_variables(pik)
-        if action.params is None:
-            action.params = {}
         flags_val = action.params.get("flags", [])
-        if isinstance(flags_val, list):
-            flags_str = " ".join(str(x) for x in flags_val)
-        elif flags_val is not None:
-            flags_str = str(flags_val)
+        if action.authorized_args is not None:
+            if (
+                not isinstance(flags_val, (tuple, list))
+                or tuple(flags_val) != action.authorized_args
+            ):
+                raise PermissionError("Arguments changed after authorization.")
+            action.params["flags"] = list(action.authorized_args)
+            flags_str = shlex.join(action.authorized_args)
         else:
-            flags_str = ""
-
-        flags_str = self.gateway.interpolate_variables(flags_str, resolved_vars)
-        if isinstance(action.params.get("flags"), list):
-            import shlex
-
-            action.params["flags"] = shlex.split(flags_str) if flags_str.strip() else []
-        else:
-            action.params["flags"] = flags_str
+            resolved_vars = self.gateway.resolve_entity_variables(pik)
+            if isinstance(flags_val, (list, tuple)):
+                if not all(isinstance(arg, str) for arg in flags_val):
+                    raise ValueError("Expected string arguments.")
+                resolved = [
+                    self.gateway.interpolate_variables(arg, resolved_vars) for arg in flags_val
+                ]
+                action.params["flags"] = resolved
+                flags_str = shlex.join(resolved)
+            else:
+                flags_str = self.gateway.interpolate_variables(str(flags_val or ""), resolved_vars)
+                action.params["flags"] = flags_str
 
         # 2. Builtin 'cd' handling
         tool_data = self.registry.get_tool(action.tool_name)
         if not tool_data and action.tool_name == "cd":
+            if not action.caller.is_human_direct or action.requested_grant is not None:
+                raise PermissionError("Directory changes require direct local authority.")
             dest = flags_str.strip()
             current = self.get_cwd(str(action.session_id))
             new_path = os.path.abspath(os.path.join(current, dest))
@@ -571,7 +657,14 @@ class ExecutionSession:
             await self.gateway.validate_action(action)
             if isinstance(self.runner, Executor):
                 self.runner.check_isolation(adapter)
-        except Exception as e:
+        except (
+            ValueError,
+            PermissionError,
+            RuntimeError,
+            TypeError,
+            OSError,
+            LookupError,
+        ) as e:
             await self._emit_event(
                 action.action_id, ExecutionFailed(action_id=action.action_id, error=str(e))
             )
@@ -672,8 +765,8 @@ class ExecutionSession:
             try:
                 with open(log_file_path, "a", encoding="utf-8", errors="replace") as f:
                     f.write(text)
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.warning("Failed fallback log write to %s: %s", log_file_path, exc)
 
         await self._emit_event(
             action_id, ExecutionChunk(action_id=action_id, text=text, is_error=is_error)
@@ -756,6 +849,100 @@ class ExecutionSession:
         )
         return start_time
 
+    async def _safe_on_chunk(self, on_chunk: Optional[Callable[[str], Any]], text: str) -> None:
+        if not on_chunk:
+            return
+        try:
+            await on_chunk(text)
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            LookupError,
+            OSError,
+        ) as exc:
+            logger.debug("on_chunk callback failed: %s", exc)
+
+    def _resolve_phase_outcomes(
+        self,
+        action_id: UUID,
+        job: JobStatus,
+        err_msg: Optional[str],
+        findings_parsed: int,
+        findings_persisted: int,
+        cancelled: bool,
+        timed_out: bool,
+        persistence_failed: bool,
+        event_persist_failed: bool,
+    ) -> Tuple[Dict[str, str], ExecutionOutcomeReport]:
+        get_outcome_fn = getattr(self.runner, "get_run_outcome", None)
+        runner_outcome = get_outcome_fn(str(action_id)) if callable(get_outcome_fn) else None
+
+        is_cancelled = cancelled or (runner_outcome is not None and runner_outcome.cancelled)
+        is_timed_out = timed_out or (runner_outcome is not None and runner_outcome.timed_out)
+        parse_errors = runner_outcome.parse_errors if runner_outcome is not None else 0
+
+        if is_cancelled:
+            process_outcome = "cancelled"
+        elif is_timed_out:
+            process_outcome = "timed_out"
+        elif job.exit_code is not None and job.exit_code != 0 and err_msg is not None:
+            process_outcome = "non_zero_exit"
+        elif err_msg is not None and not persistence_failed and not event_persist_failed:
+            process_outcome = "failed"
+        else:
+            process_outcome = "completed"
+
+        if runner_outcome is not None:
+            if runner_outcome.stream_errors:
+                capture_outcome = "error"
+            elif not runner_outcome.capture_complete:
+                capture_outcome = "incomplete"
+            else:
+                capture_outcome = "complete"
+        elif is_cancelled or is_timed_out:
+            capture_outcome = "incomplete"
+        elif process_outcome == "failed":
+            capture_outcome = "error"
+        else:
+            capture_outcome = "complete"
+
+        if parse_errors > 0:
+            interpretation_outcome = "partial"
+        elif findings_parsed == 0:
+            interpretation_outcome = "none"
+        else:
+            interpretation_outcome = "complete"
+
+        if persistence_failed or event_persist_failed:
+            persistence_outcome = "partial" if findings_persisted > 0 else "failed"
+        elif findings_persisted > 0 or self.store is not None:
+            persistence_outcome = "persisted"
+        else:
+            persistence_outcome = "none"
+
+        phase_map = {
+            "process": process_outcome,
+            "capture": capture_outcome,
+            "interpretation": interpretation_outcome,
+            "persistence": persistence_outcome,
+        }
+        report = ExecutionOutcomeReport(
+            action_id=action_id,
+            terminal_status=job.status,
+            process_outcome=process_outcome,
+            capture_outcome=capture_outcome,
+            interpretation_outcome=interpretation_outcome,
+            persistence_outcome=persistence_outcome,
+            findings_parsed=findings_parsed,
+            findings_persisted=findings_persisted,
+            parse_errors=parse_errors,
+            exit_code=job.exit_code,
+            error=err_msg,
+        )
+        return phase_map, report
+
     async def _complete_action_execution(
         self,
         action: ActionRequest,
@@ -766,11 +953,42 @@ class ExecutionSession:
         command_summary: str,
         err_msg: Optional[str],
         findings_count: int = 0,
+        findings_parsed: Optional[int] = None,
+        cancelled: bool = False,
+        timed_out: bool = False,
+        persistence_failed: bool = False,
         remove_if_closed: bool = False,
         on_complete: Optional[Callable[[], Any]] = None,
     ) -> None:
         """Finalize spooling, persist event log, emit terminal events, and notify listeners."""
+        if action.action_id in self._terminal_emitted:
+            return
+        self._terminal_emitted.add(action.action_id)
+
+        if action.action_id in self._cancelling_jobs:
+            cancelled = True
+            if err_msg is None:
+                err_msg = "Job cancelled"
+
         elapsed = asyncio.get_event_loop().time() - start_time
+        parsed_total = findings_count if findings_parsed is None else findings_parsed
+        event_persist_failed = False
+        preliminary_failed = err_msg is not None or persistence_failed
+        job.status = JobStatusEnum.FAILED if preliminary_failed else JobStatusEnum.DONE
+        self._finalize_action_spool(action, job, log_file_path, end_label, err_msg)
+
+        phase_map, report = self._resolve_phase_outcomes(
+            action_id=action.action_id,
+            job=job,
+            err_msg=err_msg,
+            findings_parsed=parsed_total,
+            findings_persisted=findings_count,
+            cancelled=cancelled,
+            timed_out=timed_out,
+            persistence_failed=persistence_failed,
+            event_persist_failed=False,
+        )
+
         try:
             if self.store is not None:
                 buf_output = "".join(self.get_output_history(action.action_id))
@@ -784,15 +1002,25 @@ class ExecutionSession:
                     db_output = buf_output
 
                 session_id = str(action.session_id)
-                result = {"output": db_output, "log_file": log_file_path, "error": err_msg}
+                result = {
+                    "output": db_output,
+                    "log_file": log_file_path,
+                    "error": err_msg,
+                    "findings_count": findings_count,
+                    "findings_parsed": parsed_total,
+                    "parse_errors": report.parse_errors,
+                    "exit_code": job.exit_code,
+                    "phase_outcomes": phase_map,
+                }
                 message = command_summary + (f" (failed: {err_msg})" if err_msg else "")
                 event_error = None
                 try:
                     try:
                         await self.store.append_event(session_id, action, result, message)
-                    except Exception:
+                    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
                         await self.store.append_event(session_id, action, result, message)
-                except Exception as exc:
+                except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as exc:
+                    event_persist_failed = True
                     event_error = f"Failed to append action event after retry: {exc}"
                 else:
                     if str(action.action_id) in self.closed_job_ids:
@@ -803,22 +1031,43 @@ class ExecutionSession:
                                 await self.store.mark_event_closed(
                                     str(action.action_id), session_id=session_id
                                 )
-                            except Exception as exc:
+                            except (
+                                OSError,
+                                RuntimeError,
+                                ValueError,
+                                TypeError,
+                                sqlite3.Error,
+                            ) as exc:
+                                event_persist_failed = True
                                 event_error = f"Failed to mark action event closed: {exc}"
 
                 if event_error:
                     err_msg = f"{err_msg}. {event_error}" if err_msg else event_error
         except asyncio.CancelledError:
+            cancelled = True
             cancellation = "Job cancelled during action event persistence"
             err_msg = f"{err_msg}. {cancellation}" if err_msg else cancellation
 
-        if err_msg is not None:
+        if err_msg is not None or persistence_failed or event_persist_failed:
             job.status = JobStatusEnum.FAILED
-            job.error_snippet = err_msg
-        elif job.status == JobStatusEnum.RUNNING:
+            job.error_snippet = err_msg or "Persistence failed"
+        else:
             job.status = JobStatusEnum.DONE
         job.completed_at = datetime.now(UTC)
-        self._finalize_action_spool(action, job, log_file_path, end_label, err_msg)
+
+        phase_map, report = self._resolve_phase_outcomes(
+            action_id=action.action_id,
+            job=job,
+            err_msg=err_msg,
+            findings_parsed=parsed_total,
+            findings_persisted=findings_count,
+            cancelled=cancelled,
+            timed_out=timed_out,
+            persistence_failed=persistence_failed,
+            event_persist_failed=event_persist_failed,
+        )
+        self._outcome_reports[action.action_id] = report
+        self._cancelling_jobs.discard(action.action_id)
         self._notify_status(job)
 
         if job.status == JobStatusEnum.DONE:
@@ -829,6 +1078,10 @@ class ExecutionSession:
                     status=JobStatusEnum.DONE,
                     findings_count=findings_count,
                     duration_seconds=elapsed,
+                    exit_code=job.exit_code,
+                    persisted_findings_count=findings_count,
+                    parse_errors_count=report.parse_errors,
+                    phase_outcomes=phase_map,
                 ),
             )
         else:
@@ -838,6 +1091,11 @@ class ExecutionSession:
                     action_id=action.action_id,
                     error=err_msg or "Failed",
                     duration_seconds=elapsed,
+                    exit_code=job.exit_code,
+                    findings_count=findings_count,
+                    persisted_findings_count=findings_count,
+                    parse_errors_count=report.parse_errors,
+                    phase_outcomes=phase_map,
                 ),
             )
         await self._emit_event(action.action_id, None)
@@ -845,8 +1103,17 @@ class ExecutionSession:
         if on_complete:
             try:
                 await on_complete()
-            except Exception:
-                pass
+            except (
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                LookupError,
+                OSError,
+            ) as exc:
+                logger.warning(
+                    "on_complete callback failed for action %s: %s", action.action_id, exc
+                )
 
     async def _run_privileged_action(
         self,
@@ -869,6 +1136,8 @@ class ExecutionSession:
         )
 
         err_msg = None
+        cancelled = False
+        timed_out = False
         target_args: List[str] = []
         try:
             tokens = shlex.split(cmd_raw) if cmd_raw else []
@@ -899,11 +1168,7 @@ class ExecutionSession:
                     "❯ sudo: Authentication required. Suspending UI for password entry...\n"
                 )
                 await self._append_chunk(action.action_id, auth_notice, log_file_path)
-                if on_chunk:
-                    try:
-                        await on_chunk(auth_notice)
-                    except Exception:
-                        pass
+                await self._safe_on_chunk(on_chunk, auth_notice)
 
                 suspend_cm = suspend_context.suspend() if suspend_context else nullcontext()
                 with suspend_cm:
@@ -922,28 +1187,16 @@ class ExecutionSession:
 
                 resumed_notice = "[Sudo credentials validated. Live output resumed below]\n"
                 await self._append_chunk(action.action_id, resumed_notice, log_file_path)
-                if on_chunk:
-                    try:
-                        await on_chunk(resumed_notice)
-                    except Exception:
-                        pass
+                await self._safe_on_chunk(on_chunk, resumed_notice)
 
             # Stream the actual privileged command in the foreground/terminal tab
             async def handle_stdout(text: str) -> None:
                 await self._append_chunk(action.action_id, text, log_file_path, is_error=False)
-                if on_chunk:
-                    try:
-                        await on_chunk(text)
-                    except Exception:
-                        pass
+                await self._safe_on_chunk(on_chunk, text)
 
             async def handle_stderr(text: str) -> None:
                 await self._append_chunk(action.action_id, text, log_file_path, is_error=True)
-                if on_chunk:
-                    try:
-                        await on_chunk(text)
-                    except Exception:
-                        pass
+                await self._safe_on_chunk(on_chunk, text)
 
             adapter = InternalShellAdapter()
             target = BaseFinding(
@@ -969,8 +1222,19 @@ class ExecutionSession:
                 pass
 
         except asyncio.CancelledError:
+            cancelled = True
             err_msg = "Job cancelled"
-        except Exception as e:
+        except TimeoutError as e:
+            timed_out = True
+            err_msg = str(e) or "Execution timed out"
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            PermissionError,
+            TypeError,
+            LookupError,
+        ) as e:
             err_msg = str(e) or type(e).__name__
             await self._append_chunk(
                 action.action_id,
@@ -978,11 +1242,7 @@ class ExecutionSession:
                 log_file_path,
                 is_error=True,
             )
-            if on_chunk:
-                try:
-                    await on_chunk(f"[Privileged execution error: {e}]\n")
-                except Exception:
-                    pass
+            await self._safe_on_chunk(on_chunk, f"[Privileged execution error: {e}]\n")
         finally:
             command_summary = (
                 f"Ran sudo {shlex.join(target_args)}" if target_args else f"Ran sudo {cmd_raw}"
@@ -995,6 +1255,8 @@ class ExecutionSession:
                 end_label="Privileged Execution End",
                 command_summary=command_summary,
                 err_msg=err_msg,
+                cancelled=cancelled,
+                timed_out=timed_out,
                 remove_if_closed=True,
                 on_complete=on_complete,
             )
@@ -1021,11 +1283,7 @@ class ExecutionSession:
 
         async def handle_spool(text: str, is_error: bool = False) -> None:
             await self._append_chunk(action.action_id, text, log_file_path, is_error=is_error)
-            if on_chunk:
-                try:
-                    await on_chunk(text)
-                except Exception:
-                    pass
+            await self._safe_on_chunk(on_chunk, text)
 
         raw_policy = getattr(self.gateway, "policy", "safe")
         policy_str = str(getattr(raw_policy, "value", raw_policy))
@@ -1045,31 +1303,37 @@ class ExecutionSession:
         )
 
         err_msg = None
-        findings_count = 0
+        findings_parsed = 0
+        findings_persisted = 0
+        persistence_failed = False
+        cancelled = False
+        timed_out = False
         finding_buffer: List[BaseFinding] = []
         last_flush = asyncio.get_event_loop().time()
 
-        async def flush_findings():
-            nonlocal last_flush
+        async def flush_findings() -> None:
+            nonlocal last_flush, findings_persisted, persistence_failed
             if not finding_buffer:
                 return
+            to_flush = list(finding_buffer)
             if self.store is not None:
-                to_flush = list(finding_buffer)
                 session_id = str(action.session_id)
                 action_id = str(action.action_id)
                 try:
-                    await self.store.upsert_findings_batch(
-                        session_id, to_flush, action_id=action_id
-                    )
-                except Exception:
                     try:
                         await self.store.upsert_findings_batch(
                             session_id, to_flush, action_id=action_id
                         )
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"Failed to persist {len(to_flush)} finding(s) after retry: {exc}"
-                        ) from exc
+                    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
+                        await self.store.upsert_findings_batch(
+                            session_id, to_flush, action_id=action_id
+                        )
+                except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as exc:
+                    persistence_failed = True
+                    raise RuntimeError(
+                        f"Failed to persist {len(to_flush)} finding(s) after retry: {exc}"
+                    ) from exc
+                findings_persisted += len(to_flush)
             finding_buffer.clear()
             last_flush = asyncio.get_event_loop().time()
 
@@ -1079,7 +1343,7 @@ class ExecutionSession:
                 params=action.params or {},
                 context=exec_context,
             ):
-                findings_count += 1
+                findings_parsed += 1
                 finding_buffer.append(finding)
                 now = asyncio.get_event_loop().time()
                 if len(finding_buffer) >= 50 or (now - last_flush) >= 0.25:
@@ -1087,10 +1351,31 @@ class ExecutionSession:
 
             await flush_findings()
         except asyncio.CancelledError:
+            cancelled = True
             err_msg = "Job cancelled"
-        except Exception as e:
+        except TimeoutError as e:
+            timed_out = True
+            err_msg = str(e) or "Execution timed out"
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            PermissionError,
+            TypeError,
+            LookupError,
+            AttributeError,
+            sqlite3.Error,
+        ) as e:
             err_msg = str(e) or type(e).__name__
         finally:
+            if finding_buffer and not persistence_failed:
+                try:
+                    await flush_findings()
+                except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as flush_exc:
+                    err_msg = f"{err_msg}. {flush_exc}" if err_msg else str(flush_exc)
+                except asyncio.CancelledError:
+                    pass
+
             await self._complete_action_execution(
                 action=action,
                 job=job,
@@ -1099,7 +1384,11 @@ class ExecutionSession:
                 end_label="Execution End",
                 command_summary=f"Ran {action.tool_name}",
                 err_msg=err_msg,
-                findings_count=findings_count,
+                findings_count=findings_persisted,
+                findings_parsed=findings_parsed,
+                cancelled=cancelled,
+                timed_out=timed_out,
+                persistence_failed=persistence_failed,
                 remove_if_closed=False,
                 on_complete=on_complete,
             )
@@ -1107,19 +1396,36 @@ class ExecutionSession:
     async def kill_job(self, action_id: UUID) -> bool:
         """Cancel and terminate an active execution."""
         job = self.get_job(action_id)
-        if not job or job.status != JobStatusEnum.RUNNING:
+        if (
+            not job
+            or job.status != JobStatusEnum.RUNNING
+            or action_id in self._cancelling_jobs
+            or action_id in self._terminal_emitted
+        ):
             return False
 
+        self._cancelling_jobs.add(action_id)
         try:
-            await self.runner.stop(str(action_id))
-        except Exception:
-            pass
+            await asyncio.wait_for(self.runner.stop(str(action_id)), timeout=5.0)
+        except (OSError, RuntimeError, TimeoutError, ProcessLookupError, ValueError) as exc:
+            logger.warning("Runner stop failed for action %s: %s", action_id, exc)
+
         task = self.get_running_task(action_id)
+        if action_id in self._terminal_emitted:
+            return True
         if task and not task.done():
             task.cancel()
-
-        job.status = JobStatusEnum.FAILED
-        self._notify_status(job)
+        else:
+            self._terminal_emitted.add(action_id)
+            job.status = JobStatusEnum.FAILED
+            job.error_snippet = job.error_snippet or "Job cancelled"
+            job.completed_at = datetime.now(UTC)
+            self._notify_status(job)
+            await self._emit_event(
+                action_id,
+                ExecutionFailed(action_id=action_id, error=job.error_snippet),
+            )
+            await self._emit_event(action_id, None)
         return True
 
     abort_action = kill_job
@@ -1130,12 +1436,9 @@ class ExecutionSession:
         for job in target_jobs:
             try:
                 await self.kill_job(job.job_id)
-            except Exception:
-                pass
-            self._active_jobs.pop(job.job_id, None)
-            self._job_actions.pop(job.job_id, None)
-            self._job_buffers.pop(job.job_id, None)
-            self._running_tasks.pop(job.job_id, None)
+            except (OSError, RuntimeError, TimeoutError, ProcessLookupError, ValueError) as exc:
+                logger.warning("Failed to kill job %s during session eviction: %s", job.job_id, exc)
+            self.remove_job(job.job_id)
             self.closed_job_ids.discard(str(job.job_id))
 
     async def evict_sessions(self, session_ids: set[str] | List[str]) -> None:
@@ -1143,10 +1446,22 @@ class ExecutionSession:
         for sid in session_ids:
             await self.evict_session(sid)
 
-    async def shutdown(self) -> None:
-        """Gracefully stop all running executions."""
+    async def shutdown(self, timeout_seconds: float = 5.0) -> None:
+        """Gracefully stop all running executions within a bounded timeout (idempotent)."""
         tasks = list(self._running_tasks.values())
-        if tasks:
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        runner_shutdown = getattr(self.runner, "shutdown", None)
+        if callable(runner_shutdown):
+            tasks.append(asyncio.create_task(runner_shutdown()))
+        if not tasks:
+            return
+        done, pending = await asyncio.wait(tasks, timeout=max(0.1, float(timeout_seconds)))
+        for task in pending:
+            task.cancel()
+        if pending:
+            logger.warning("Shutdown deadline reached with %d tasks pending", len(pending))
+        for task in done:
+            if not task.cancelled() and task.exception() is not None:
+                logger.warning("Task failed during shutdown: %s", type(task.exception()).__name__)

@@ -17,7 +17,7 @@ from ether.graph.store import GraphStore
 from ether.mcp.security import OperationType, SecurityMiddleware
 from ether.mcp.server import MCPServer, create_mcp_server
 from ether.schemas.network import NetworkHost, NetworkService
-from ether.schemas.power import ActionRequest, ActionSource
+from ether.schemas.power import ActionRequest, ActionSource, CallerIdentity
 from tools.dnspython.adapter import DnsPythonAdapter
 from tools.mysql_probe.adapter import MysqlProbeAdapter
 from tools.postgres_probe.adapter import PostgresProbeAdapter
@@ -90,6 +90,7 @@ async def test_gateway_values(sep, monkeypatch):
     async def check(value):
         return await gate.validate_action(
             ActionRequest(
+                caller=CallerIdentity.local_cli("fixture"),
                 session_id=uuid4(),
                 tool_name="fixture",
                 is_explicit_shell=True,

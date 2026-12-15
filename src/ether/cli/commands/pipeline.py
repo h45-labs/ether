@@ -26,12 +26,18 @@ async def handle_pipeline_run(args: Any, context: CliContext) -> int:
             if not isinstance(context.policy, GatePolicy)
             else context.policy
         )
+        cli_caller = getattr(context, "caller", None)
         gw = ActionGateway(registry=registry, store=store, policy=policy, settings=context.settings)
-        service = SupervisedExecutionService(gateway=gw, store=store)
-        result = await service.execute_pipeline(expression=expression, session_id=session_id)
+        service = SupervisedExecutionService(gateway=gw, store=store, default_caller=cli_caller)
+        result = await service.execute_pipeline(
+            expression=expression, session_id=session_id, caller=cli_caller
+        )
 
         if result.get("is_error"):
-            print_error(result.get("message") or "Pipeline execution failed.")
+            if context.is_json:
+                print_json(result)
+            else:
+                print_error(result["message"] + " " + result["next_step"])
             return EXIT_RUNTIME_ERROR
 
     print_json(

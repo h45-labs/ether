@@ -56,3 +56,5 @@
 - Test request validation and kernel enforcement independently. Require both an allowed and a denied destination in the private namespace.
 
 - Reject unrecognized plugin trust modes before loading adapters. Verify signed fixtures with both hex and Base64 keys.
+
+- Count stored graph nodes when benchmarking scale. Inserting service findings can also create host nodes.

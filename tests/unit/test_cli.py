@@ -576,7 +576,7 @@ async def test_cli_graph_search(tmp_path, capsys):
 
 @pytest.mark.asyncio
 async def test_cli_run_preflight_error_rendering(tmp_path, capsys):
-    """Verify handle_run renders PreflightIssue fields (category, title, description, remediation_hint)."""
+    """Verify preflight failures include a safe remedy and omit the destination."""
     from types import SimpleNamespace
 
     from ether.cli.commands.run import handle_run
@@ -594,9 +594,9 @@ async def test_cli_run_preflight_error_rendering(tmp_path, capsys):
     code = await handle_run(args, ctx)
     assert code == EXIT_RUNTIME_ERROR
     captured = capsys.readouterr()
-    assert "Preflight validation failed for 'nmap':" in captured.err
-    assert "[security]" in captured.err
-    assert "metadata" in captured.err.lower()
+    assert "Preflight validation failed" in captured.err
+    assert "169.254.169.254" not in captured.err
+    assert "rejected by policy" in captured.err
     assert "Remedy:" in captured.err
 
 

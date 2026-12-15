@@ -52,7 +52,7 @@ async def test_mcp_scope_blocked_diagnostic():
     assert payload["is_error"] is True
     assert payload["error_category"] == ExecutionErrorCategory.SCOPE_BLOCKED.value
     assert payload["exit_code"] == 1
-    assert "rejected by policy safe" in payload["message"]
+    assert "rejected by policy" in payload["message"]
     assert "stderr_snippet" in payload
 
     # Verify session is still alive and responsive to subsequent queries
@@ -95,7 +95,7 @@ async def test_mcp_binary_missing_diagnostic():
     assert payload["is_error"] is True
     assert payload["error_category"] == ExecutionErrorCategory.BINARY_MISSING.value
     assert payload["exit_code"] == 127
-    assert "Tool 'non_existent_tool_xyz' is not registered" in payload["stderr_snippet"]
+    assert "Tool unavailable" in payload["stderr_snippet"]
 
     await exec_sess.shutdown()
     await store.close()
@@ -144,7 +144,7 @@ async def test_mcp_target_unreachable_diagnostic():
 
     assert payload["is_error"] is True
     assert payload["error_category"] == ExecutionErrorCategory.TARGET_UNREACHABLE.value
-    assert "Connection refused" in payload["stderr_snippet"]
+    assert "Target unreachable" in payload["stderr_snippet"]
 
     await exec_sess.shutdown()
     await store.close()
@@ -242,7 +242,40 @@ async def test_mcp_non_zero_exit_diagnostic():
 
     assert payload["is_error"] is True
     assert payload["error_category"] == ExecutionErrorCategory.NON_ZERO_EXIT.value
-    assert "Fatal internal error" in payload["stderr_snippet"]
+    assert "Fatal internal error" not in payload["stderr_snippet"]
 
     await exec_sess.shutdown()
     await store.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_invalid_input_and_storage_failures_are_safe(monkeypatch):
+    import sqlite3
+    from uuid import UUID
+
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        _, sid = await store.get_or_create_default_session()
+        server = create_mcp_server(store, default_session_id=sid)
+        invalid = await server.call_tool("inspect_entity", {})
+        assert invalid.is_error
+        error = json.loads(invalid.content[0].text)
+        assert error["phase"] == "input"
+        assert error["next_step"]
+        assert UUID(error["correlation_id"])
+
+        async def unavailable(*args, **kwargs):
+            raise sqlite3.OperationalError("private synthetic storage path")
+
+        monkeypatch.setattr(store, "get_graph", unavailable)
+        failed = await server.call_tool("inspect_entity", {"entity_id": "fixture"})
+        assert failed.is_error
+        payload = json.loads(failed.content[0].text)
+        assert payload["code"] == "PERSISTENCE_FAILED"
+        assert payload["phase"] == "persistence"
+        assert payload["next_step"]
+        assert UUID(payload["correlation_id"]) != UUID(error["correlation_id"])
+        assert "private synthetic" not in failed.content[0].text
+    finally:
+        await store.close()

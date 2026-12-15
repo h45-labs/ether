@@ -49,6 +49,7 @@ jobs:
       - name: Run Ruff Lint & Format Check
         run: |
           uv run ruff check .
+          uv run ruff check --select BLE001,S110 src/ether/gateway src/ether/core/executor.py src/ether/core/session.py
           uv run ruff format --check .
 
       - name: Run Strict Static Type Check (MyPy)
