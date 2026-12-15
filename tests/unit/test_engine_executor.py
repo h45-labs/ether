@@ -173,3 +173,64 @@ async def test_executor_skips_internal_spooler_when_on_output_provided(tmp_path)
 
     assert any("out" in c for c in seen)
     assert not log_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_stream_decoder_preserves_channel_boundaries_and_flushes_at_eof(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    process = SimpleNamespace(
+        stdout=SimpleNamespace(
+            read=AsyncMock(side_effect=[b"a\xe2", b"\x82\xac\n", b"b\xe2", b""])
+        ),
+        stderr=SimpleNamespace(read=AsyncMock(side_effect=[b"\xc3", b"\xa9", b""])),
+        returncode=0,
+    )
+    monkeypatch.setattr("asyncio.create_subprocess_exec", AsyncMock(return_value=process))
+    stdout, stderr = AsyncMock(), AsyncMock()
+    parsed = []
+
+    class RecordingAdapter(_ExitCodeAdapter):
+        async def parse_output(self, raw_stdout, target, context=None):
+            parsed.append(raw_stdout)
+            if False:
+                yield
+
+    async for _ in Executor().run_tool(
+        RecordingAdapter(0),
+        NetworkHost.create(ip="127.0.0.1"),
+        {},
+        on_output=stdout,
+        on_error_output=stderr,
+    ):
+        pass
+
+    assert "".join(c.args[0] for c in stdout.await_args_list) == "a€\nb\ufffd"
+    assert "".join(c.args[0] for c in stderr.await_args_list) == "é"
+    assert parsed == ["a€", "b\ufffd"]
+
+
+@pytest.mark.asyncio
+async def test_callback_failure_reaches_caller_even_with_full_pipe():
+    import asyncio
+    import sys
+
+    class FloodAdapter(_ExitCodeAdapter):
+        def build_command(self, target, params):
+            return [sys.executable, "-c", "import sys; sys.stdout.write('x' * 1000000)"]
+
+    async def fail(_text):
+        raise OSError("fixture sink failed")
+
+    executor = Executor()
+
+    async def run():
+        async for _ in executor.run_tool(
+            FloodAdapter(0), NetworkHost.create(ip="127.0.0.1"), {}, task_id="sink", on_output=fail
+        ):
+            pass
+
+    with pytest.raises(OSError, match="fixture sink failed"):
+        await asyncio.wait_for(run(), timeout=5)
+    assert executor.get_exit_code("sink") is not None

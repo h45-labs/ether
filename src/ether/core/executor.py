@@ -1,11 +1,13 @@
 """Asynchronous tool execution engine."""
 
 import asyncio
+import codecs
 import logging
 import os
 import shlex
 import shutil
 from collections import deque
+from contextlib import suppress
 from typing import Any, AsyncIterator, Callable, Coroutine, Dict, Optional, Tuple
 
 from ether.common import strip_ansi
@@ -304,14 +306,24 @@ class Executor:
         spooler = LogSpooler(log_file_path) if (log_file_path and not on_output) else None
         tarpit_guard = StreamTarpitGuard(window_seconds=15.0)
         tarpit_flag = [False]
+        stream_errors: list[Exception] = []
 
         async def _drain_stream(stream, callback, is_stdout=True):
             buffer = ""
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             try:
                 while True:
                     # 64KB read chunks for high-throughput stream draining without event loop starvation
                     chunk = await stream.read(65536)
+                    raw_text = decoder.decode(chunk, final=not chunk)
                     if not chunk:
+                        if raw_text:
+                            if spooler:
+                                spooler.write(raw_text)
+                            if callback:
+                                await callback(raw_text)
+                            if is_stdout:
+                                buffer += raw_text
                         # Process any remaining text in the buffer as a final line
                         if buffer and is_stdout:
                             final_line = buffer.split("\r")[-1].strip()
@@ -346,7 +358,9 @@ class Executor:
                                     process.kill()
                             break
 
-                    raw_text = chunk.decode(errors="replace")
+                    if not raw_text:
+                        await asyncio.sleep(self._loop_yield_sec)
+                        continue
                     if spooler:
                         spooler.write(raw_text)
 
@@ -385,7 +399,17 @@ class Executor:
                     # Explicitly yield control to the asyncio event loop in tight streaming loops
                     await asyncio.sleep(self._loop_yield_sec)
             except Exception as e:
-                logger.error(f"Error draining stream: {e}")
+                stream_errors.append(e)
+                # A failed sink leaves a writer blocked on a full pipe. Stop it and
+                # release buffered output without re-entering the failed callback.
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                with suppress(OSError):
+                    while True:
+                        if not await stream.read(65536):
+                            break
+                        await asyncio.sleep(0)
 
         # Start drain tasks
         stdout_task = asyncio.create_task(_drain_stream(process.stdout, on_output, is_stdout=True))
@@ -480,6 +504,9 @@ class Executor:
 
         if tracking_id and process.returncode is not None:
             self._last_exit_codes[tracking_id] = process.returncode
+
+        if stream_errors:
+            raise stream_errors[0]
 
         if process.returncode is not None and process.returncode != 0:
             logger.error(f"Command failed with exit code {process.returncode}")
