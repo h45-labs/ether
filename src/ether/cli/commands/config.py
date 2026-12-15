@@ -6,12 +6,17 @@ from typing import Any
 
 from ether import paths
 from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
-from ether.cli.formatters import print_error, print_json
+from ether.cli.output import (
+    context_modes,
+    emit_error_response,
+    emit_success_response,
+)
 from ether.config import EtherSettings
 
 
 def handle_config_show(args: Any, context: CliContext) -> int:
     """Print resolved EtherSettings (with secrets redacted unless --unmask)."""
+    is_json, is_quiet = context_modes(context)
     unmask = bool(getattr(args, "unmask", False))
     settings = context.settings
     payload = settings.model_dump() if unmask else settings.to_redacted_dict()
@@ -20,39 +25,56 @@ def handle_config_show(args: Any, context: CliContext) -> int:
         "config_exists": EtherSettings.default_config_path(context.data_dir).is_file(),
     }
 
-    if context.is_json:
-        print_json(payload)
-        return EXIT_SUCCESS
-
-    print(
+    lines = [
         f"Config File: {payload['_meta']['config_path']} (exists: {payload['_meta']['config_exists']})"
-    )
+    ]
     for section, values in payload.items():
         if section == "_meta":
             continue
-        print(f"\n[{section}]")
+        lines.append(f"\n[{section}]")
         if isinstance(values, dict):
             for k, v in values.items():
-                print(f"  {k} = {v!r}")
+                lines.append(f"  {k} = {v!r}")
+
+    emit_success_response(
+        payload,
+        human_text="\n".join(lines),
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
 def handle_config_path(args: Any, context: CliContext) -> int:
     """Print the active config.toml path."""
+    is_json, is_quiet = context_modes(context)
     cfg_path = EtherSettings.default_config_path(context.data_dir)
-    if context.is_json:
-        print_json({"config_path": str(cfg_path), "exists": cfg_path.is_file()})
-    else:
-        print(str(cfg_path))
+    emit_success_response(
+        {"config_path": str(cfg_path), "exists": cfg_path.is_file()},
+        human_text=str(cfg_path),
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
 def handle_config_init(args: Any, context: CliContext) -> int:
     """Generate a starter config.toml with documented EtherSettings defaults."""
+    is_json, is_quiet = context_modes(context)
     cfg_path = EtherSettings.default_config_path(context.data_dir)
     force = bool(getattr(args, "force", False))
     if cfg_path.exists() and not force:
-        print_error(f"Config already exists at {cfg_path}. Pass --force to overwrite.")
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message=f"Config already exists at {cfg_path}. Pass --force to overwrite.",
+            next_step="Re-run with --force to overwrite the existing configuration file.",
+            exit_code=EXIT_RUNTIME_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+            extra={"config_path": str(cfg_path)},
+        )
         return EXIT_RUNTIME_ERROR
 
     s = context.settings
@@ -79,8 +101,10 @@ def handle_config_init(args: Any, context: CliContext) -> int:
         f"lazy_load_adapters = {str(s.registry.lazy_load_adapters).lower()}\n"
     )
     paths.atomic_create_file(str(cfg_path), toml_text)
-    if context.is_json:
-        print_json({"config_path": str(cfg_path), "created": True})
-    else:
-        print(f"[+] Wrote starter configuration to {cfg_path}")
+    emit_success_response(
+        {"config_path": str(cfg_path), "created": True},
+        human_text=f"[+] Wrote starter configuration to {cfg_path}",
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS

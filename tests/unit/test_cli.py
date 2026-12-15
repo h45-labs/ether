@@ -317,7 +317,11 @@ def test_cli_tool_list_and_info(capsys):
     code = main(["tool", "list", "--json"])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    tools = json.loads(captured.out)
+    tools_payload = json.loads(captured.out)
+    assert tools_payload["is_error"] is False
+    assert tools_payload["status"] == "ok"
+    assert tools_payload["exit_code"] == EXIT_SUCCESS
+    tools = tools_payload["tools"]
     assert isinstance(tools, list)
     assert any(t["name"] == "nmap" and t.get("tier") == "subprocess" for t in tools)
 
@@ -326,6 +330,8 @@ def test_cli_tool_list_and_info(capsys):
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     info = json.loads(captured.out)
+    assert info["is_error"] is False
+    assert info["status"] == "ok"
     assert info["name"] == "nmap"
     assert info["binary"] == "nmap"
     assert info["tier"] == "subprocess"
@@ -348,7 +354,9 @@ async def test_cli_session_and_graph_commands(tmp_path, capsys):
     code = await async_main(["session", "list", "--db", db_file, "--json"])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    sessions = json.loads(captured.out)
+    sessions_payload = json.loads(captured.out)
+    assert sessions_payload["is_error"] is False
+    sessions = sessions_payload["sessions"]
     assert any(s["id"] == sess_id for s in sessions)
 
     # 3. Insert a finding node directly to verify graph query & export
@@ -362,7 +370,9 @@ async def test_cli_session_and_graph_commands(tmp_path, capsys):
     code = await async_main(["graph", "list-nodes", sess_id, "--db", db_file, "--json"])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes = json.loads(captured.out)
+    nodes_payload = json.loads(captured.out)
+    assert nodes_payload["is_error"] is False
+    nodes = nodes_payload["nodes"]
     assert len(nodes) >= 1
     assert any(n["pik"].get("ip") == "10.10.10.10" for n in nodes)
 
@@ -510,7 +520,7 @@ async def test_cli_graph_list_nodes_include_stale_and_prune(tmp_path, capsys):
     code = await async_main(["graph", "list-nodes", sess_id, "--json", "--db", db_file])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes = json.loads(captured.out)
+    nodes = json.loads(captured.out)["nodes"]
     assert len(nodes) == 1
     assert nodes[0]["pik"]["ip"] == "10.0.0.2"
 
@@ -520,7 +530,7 @@ async def test_cli_graph_list_nodes_include_stale_and_prune(tmp_path, capsys):
     )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes_all = json.loads(captured.out)
+    nodes_all = json.loads(captured.out)["nodes"]
     assert len(nodes_all) == 2
 
     # 3. Prune stale nodes
@@ -538,7 +548,7 @@ async def test_cli_graph_list_nodes_include_stale_and_prune(tmp_path, capsys):
     )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes_remaining = json.loads(captured.out)
+    nodes_remaining = json.loads(captured.out)["nodes"]
     assert len(nodes_remaining) == 1
     assert nodes_remaining[0]["pik"]["ip"] == "10.0.0.2"
 
@@ -571,7 +581,7 @@ async def test_cli_graph_search(tmp_path, capsys):
     )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    results = json.loads(captured.out)
+    results = json.loads(captured.out)["results"]
     assert len(results) >= 1
     assert results[0]["schema_type"] == "network.host"
     assert "similarity" in results[0]
@@ -744,7 +754,7 @@ async def test_cli_graph_list_nodes_credential_masking(tmp_path, capsys):
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     assert "SuperSecretPassword123!" not in captured.out
-    nodes = json.loads(captured.out)
+    nodes = json.loads(captured.out)["nodes"]
     cred_node = next(n for n in nodes if n["schema_type"] == "credential.found")
     assert cred_node["data"]["password"] == "********"
 
@@ -752,6 +762,6 @@ async def test_cli_graph_list_nodes_credential_masking(tmp_path, capsys):
     code = await async_main(["graph", "list-nodes", sess_id, "--unmask", "--json", "--db", db_file])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes_unmasked = json.loads(captured.out)
+    nodes_unmasked = json.loads(captured.out)["nodes"]
     cred_node_unmasked = next(n for n in nodes_unmasked if n["schema_type"] == "credential.found")
     assert cred_node_unmasked["data"]["password"] == "SuperSecretPassword123!"

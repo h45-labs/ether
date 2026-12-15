@@ -237,7 +237,7 @@ async def test_cli_ops_and_graph_commands(seeded_store, tmp_path, capsys):
     assert (
         await handle_graph_list_nodes(SimpleNamespace(session_id=s1, limit=2), ctx) == EXIT_SUCCESS
     )
-    assert len(json.loads(capsys.readouterr().out)) == 2
+    assert len(json.loads(capsys.readouterr().out)["nodes"]) == 2
 
     assert (
         await handle_graph_attack_path(

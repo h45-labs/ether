@@ -4,8 +4,8 @@ import asyncio
 import logging
 from typing import Any
 
-from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
-from ether.cli.formatters import print_error
+from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, EXIT_USAGE_ERROR, CliContext
+from ether.cli.output import context_modes, emit_error_response
 from ether.gateway.gate import GatePolicy
 from ether.mcp.server import create_mcp_server
 
@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 async def handle_mcp(args: Any, context: CliContext) -> int:
     """Launch the Native Model Context Protocol (MCP) server."""
+    is_json, is_quiet = context_modes(context)
     mcp_cfg = context.settings.mcp
     transport = getattr(args, "transport", None) or mcp_cfg.transport
     session_id = getattr(args, "session_id", None)
@@ -32,9 +33,18 @@ async def handle_mcp(args: Any, context: CliContext) -> int:
     is_loopback = host in ("127.0.0.1", "localhost", "::1", "127.0.0.2")
     if transport == "sse" and not is_loopback and not auth_token:
         if policy == GatePolicy.SAFE:
-            print_error(
-                f"Binding MCP SSE server to external interface '{host}' under SAFE policy "
-                "requires authentication. Provide --auth-token <TOKEN> or set ETHER_MCP_AUTH_TOKEN."
+            emit_error_response(
+                code="SCOPE_BLOCKED",
+                error="PolicyViolationError",
+                phase="authorization",
+                message=(
+                    f"Binding MCP SSE server to external interface '{host}' under SAFE policy "
+                    "requires authentication. Provide --auth-token <TOKEN> or set ETHER_MCP_AUTH_TOKEN."
+                ),
+                next_step="Provide --auth-token <TOKEN>, set ETHER_MCP_AUTH_TOKEN, or bind to 127.0.0.1.",
+                exit_code=EXIT_RUNTIME_ERROR,
+                is_json=is_json,
+                is_quiet=is_quiet,
             )
             return EXIT_RUNTIME_ERROR
         else:
@@ -81,12 +91,30 @@ async def handle_mcp(args: Any, context: CliContext) -> int:
             elif transport == "sse":
                 await server.run_sse_async(host=host, port=port)
             else:
-                print_error(f"Unsupported transport '{transport}'. Use 'stdio' or 'sse'.")
-                return EXIT_RUNTIME_ERROR
+                emit_error_response(
+                    code="INVALID_ARGUMENT",
+                    error="UsageError",
+                    phase="input",
+                    message=f"Unsupported transport '{transport}'. Use 'stdio' or 'sse'.",
+                    next_step="Specify --transport stdio or --transport sse.",
+                    exit_code=EXIT_USAGE_ERROR,
+                    is_json=is_json,
+                    is_quiet=is_quiet,
+                )
+                return EXIT_USAGE_ERROR
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         except Exception as e:
-            print_error(f"MCP server runtime error: {e}")
+            emit_error_response(
+                code="INTERNAL_ERROR",
+                error=type(e).__name__,
+                phase="execution",
+                message=f"MCP server runtime error: {e}",
+                next_step="Check MCP server configuration and port availability.",
+                exit_code=EXIT_RUNTIME_ERROR,
+                is_json=is_json,
+                is_quiet=is_quiet,
+            )
             return EXIT_RUNTIME_ERROR
 
     return EXIT_SUCCESS

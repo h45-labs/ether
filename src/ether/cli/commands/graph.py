@@ -5,8 +5,14 @@ import json
 import os
 from typing import Any
 
-from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
-from ether.cli.formatters import print_error, print_json, print_table
+from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, EXIT_USAGE_ERROR, CliContext
+from ether.cli.output import (
+    context_modes,
+    emit_error_response,
+    emit_info,
+    emit_success_response,
+    emit_table,
+)
 from ether.common.crypto import decrypt_bytes, encrypt_bytes
 from ether.graph.crypto import CryptoEngine
 from ether.graph.query import (
@@ -73,6 +79,7 @@ def _mask_credential_node(node: dict[str, Any], unmask: bool) -> dict[str, Any]:
 
 async def handle_graph_list_nodes(args: Any, context: CliContext) -> int:
     """List finding nodes recorded in an investigation session."""
+    is_json, is_quiet = context_modes(context)
     schema_type = getattr(args, "type", None)
     include_stale = bool(getattr(args, "include_stale", False))
     unmask = bool(getattr(args, "unmask", False))
@@ -94,8 +101,13 @@ async def handle_graph_list_nodes(args: Any, context: CliContext) -> int:
 
     parsed_nodes = [_mask_credential_node(n, unmask=unmask) for n in nodes]
 
-    if context.is_json:
-        print_json(parsed_nodes)
+    if is_json:
+        emit_success_response(
+            {"session_id": session_id, "total": len(parsed_nodes), "nodes": parsed_nodes},
+            status="ok" if parsed_nodes else "empty",
+            is_json=True,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     headers = ["NODE ID", "SCHEMA TYPE", "TARGET / PIK", "STATUS"]
@@ -117,26 +129,45 @@ async def handle_graph_list_nodes(args: Any, context: CliContext) -> int:
             ]
         )
 
-    print_table(headers, rows)
+    emit_table(headers, rows, is_json=False, is_quiet=is_quiet)
     return EXIT_SUCCESS
 
 
 async def handle_graph_export(args: Any, context: CliContext) -> int:
     """Export session finding graph and relations to JSON or encrypted archive."""
+    is_json, is_quiet = context_modes(context)
     session_id = getattr(args, "session_id", None)
     output_path = getattr(args, "output", None)
     encrypt = bool(getattr(args, "encrypt", False))
     passphrase = getattr(args, "passphrase", None)
 
     if not session_id:
-        print_error("session_id is required.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="session_id is required.",
+            next_step="Provide a session_id: ether graph export <session_id>.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+        return EXIT_USAGE_ERROR
 
     if encrypt and not passphrase:
         try:
             passphrase = getpass.getpass("Enter archive encryption passphrase: ")
         except Exception:
-            print_error("Encryption requested but no passphrase supplied.")
+            emit_error_response(
+                code="INVALID_ARGUMENT",
+                error="UsageError",
+                phase="input",
+                message="Encryption requested but no passphrase supplied.",
+                next_step="Pass --passphrase <value> or supply a passphrase interactively.",
+                exit_code=EXIT_RUNTIME_ERROR,
+                is_json=is_json,
+                is_quiet=is_quiet,
+            )
             return EXIT_RUNTIME_ERROR
 
     async with context.open_store() as store:
@@ -184,38 +215,62 @@ async def handle_graph_export(args: Any, context: CliContext) -> int:
             with open(output_path, "w", encoding="utf-8") as f:
                 f.write(raw_json)
 
-        if context.is_json:
-            print_json(
-                {
-                    "session_id": session_id,
-                    "output_path": output_path,
-                    "nodes_count": len(nodes),
-                    "edges_count": len(edges),
-                    "encrypted": encrypt,
-                }
-            )
-        else:
-            suffix = "encrypted archive " if encrypt else ""
-            print(
+        suffix = "encrypted archive " if encrypt else ""
+        emit_success_response(
+            {
+                "session_id": session_id,
+                "output_path": output_path,
+                "nodes_count": len(nodes),
+                "edges_count": len(edges),
+                "encrypted": encrypt,
+            },
+            human_text=(
                 f"[+] Exported {len(nodes)} nodes and {len(edges)} edges to {suffix}'{output_path}'"
-            )
+            ),
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
     else:
         if encrypt:
-            print_error("Encrypted export requires an output file path (-o <path>).")
-            return EXIT_RUNTIME_ERROR
-        print_json(export_data)
+            emit_error_response(
+                code="INVALID_ARGUMENT",
+                error="UsageError",
+                phase="input",
+                message="Encrypted export requires an output file path (-o <path>).",
+                next_step="Pass -o <path> / --output <path> when using --encrypt.",
+                exit_code=EXIT_USAGE_ERROR,
+                is_json=is_json,
+                is_quiet=is_quiet,
+            )
+            return EXIT_USAGE_ERROR
+        emit_success_response(
+            export_data,
+            human_text=raw_json,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
 
     return EXIT_SUCCESS
 
 
 async def handle_graph_import(args: Any, context: CliContext) -> int:
     """Import findings from a JSON file or encrypted archive into an investigation session."""
+    is_json, is_quiet = context_modes(context)
     input_path = getattr(args, "input", None)
     session_id = getattr(args, "session_id", None)
     passphrase = getattr(args, "passphrase", None)
 
     if not input_path or not os.path.exists(input_path):
-        print_error(f"Input file '{input_path}' not found.")
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="NotFound",
+            phase="input",
+            message=f"Input file '{input_path}' not found.",
+            next_step="Provide a valid path to an exported graph JSON or encrypted archive.",
+            exit_code=EXIT_RUNTIME_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
         return EXIT_RUNTIME_ERROR
 
     with open(input_path, "rb") as f:
@@ -227,20 +282,47 @@ async def handle_graph_import(args: Any, context: CliContext) -> int:
             try:
                 passphrase = getpass.getpass("Enter archive decryption passphrase: ")
             except Exception:
-                print_error("Encrypted archive detected but no passphrase supplied.")
+                emit_error_response(
+                    code="INVALID_ARGUMENT",
+                    error="UsageError",
+                    phase="input",
+                    message="Encrypted archive detected but no passphrase supplied.",
+                    next_step="Pass --passphrase <value> or supply a passphrase interactively.",
+                    exit_code=EXIT_RUNTIME_ERROR,
+                    is_json=is_json,
+                    is_quiet=is_quiet,
+                )
                 return EXIT_RUNTIME_ERROR
 
         try:
             plaintext = decrypt_bytes(file_bytes, passphrase)
             data = json.loads(plaintext.decode("utf-8"))
         except Exception as exc:
-            print_error(f"Failed to decrypt archive: {exc}")
+            emit_error_response(
+                code="INVALID_ARGUMENT",
+                error="DecryptionFailed",
+                phase="input",
+                message=f"Failed to decrypt archive: {exc}",
+                next_step="Verify the passphrase and archive integrity.",
+                exit_code=EXIT_RUNTIME_ERROR,
+                is_json=is_json,
+                is_quiet=is_quiet,
+            )
             return EXIT_RUNTIME_ERROR
     else:
         try:
             data = json.loads(file_bytes.decode("utf-8"))
         except Exception as exc:
-            print_error(f"Failed to parse JSON input file: {exc}")
+            emit_error_response(
+                code="INVALID_ARGUMENT",
+                error="InvalidJson",
+                phase="input",
+                message=f"Failed to parse JSON input file: {exc}",
+                next_step="Verify the input file contains valid JSON.",
+                exit_code=EXIT_RUNTIME_ERROR,
+                is_json=is_json,
+                is_quiet=is_quiet,
+            )
             return EXIT_RUNTIME_ERROR
 
     async with context.open_store() as store:
@@ -278,43 +360,65 @@ async def handle_graph_import(args: Any, context: CliContext) -> int:
             await store.upsert_findings_batch(session_id, findings_to_upsert)
             imported_count = len(findings_to_upsert)
 
-    if context.is_json:
-        print_json({"session_id": session_id, "imported_nodes": imported_count})
-    else:
-        print(f"[+] Successfully imported {imported_count} nodes into session '{session_id}'")
-
+    emit_success_response(
+        {"session_id": session_id, "imported_nodes": imported_count},
+        human_text=f"[+] Successfully imported {imported_count} nodes into session '{session_id}'",
+        status="ok" if imported_count else "empty",
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
 async def handle_graph_prune(args: Any, context: CliContext) -> int:
     """Prune decayed stale nodes older than max_age_seconds from a session."""
+    is_json, is_quiet = context_modes(context)
     session_id = getattr(args, "session_id", None)
     if not session_id:
-        print_error("session_id is required.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="session_id is required.",
+            next_step="Provide a session_id: ether graph prune <session_id>.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+        return EXIT_USAGE_ERROR
 
     max_age = int(getattr(args, "max_age", 604800))
 
     async with context.open_store() as store:
         pruned_count = await store.prune_stale_nodes(session_id, max_age_seconds=max_age)
 
-    if context.is_json:
-        print_json({"session_id": session_id, "pruned_nodes": pruned_count})
-    else:
-        print(f"[+] Successfully pruned {pruned_count} stale node(s) from session '{session_id}'.")
-
+    emit_success_response(
+        {"session_id": session_id, "pruned_nodes": pruned_count},
+        human_text=f"[+] Successfully pruned {pruned_count} stale node(s) from session '{session_id}'.",
+        status="ok" if pruned_count else "empty",
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
 async def handle_graph_search(args: Any, context: CliContext) -> int:
     """Perform offline semantic search against finding entities in an investigation session."""
+    is_json, is_quiet = context_modes(context)
     session_id = getattr(args, "session_id", None)
     query = getattr(args, "query", None)
     if not session_id or not query:
-        print_error(
-            "session_id and query are required. Usage: ether graph search <session_id> '<query>'"
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="session_id and query are required. Usage: ether graph search <session_id> '<query>'",
+            next_step="Provide both <session_id> and '<query>'.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
         )
-        return EXIT_RUNTIME_ERROR
+        return EXIT_USAGE_ERROR
 
     limit = int(getattr(args, "limit", 10) or 10)
     min_score = float(getattr(args, "min_score", 0.0) or 0.0)
@@ -329,12 +433,21 @@ async def handle_graph_search(args: Any, context: CliContext) -> int:
             schema_type=schema_type,
         )
 
-    if context.is_json:
-        print_json(results)
+    if is_json:
+        emit_success_response(
+            {"session_id": session_id, "query": query, "total": len(results), "results": results},
+            status="ok" if results else "empty",
+            is_json=True,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     if not results:
-        print(f"No semantic matches found for query '{query}' in session {session_id}.")
+        emit_info(
+            f"No semantic matches found for query '{query}' in session {session_id}.",
+            is_json=False,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     headers = ["SCORE", "NODE ID", "SCHEMA TYPE", "TARGET / SUMMARY"]
@@ -371,16 +484,26 @@ async def handle_graph_search(args: Any, context: CliContext) -> int:
             summary = summary[:57] + "..."
         rows.append([score, nid, st, summary])
 
-    print_table(headers, rows)
+    emit_table(headers, rows, is_json=False, is_quiet=is_quiet)
     return EXIT_SUCCESS
 
 
 async def handle_graph_belief(args: Any, context: CliContext) -> int:
     """Inspect and evaluate Bayesian beliefs and deception state for a session."""
+    is_json, is_quiet = context_modes(context)
     session_id = getattr(args, "session_id", None)
     if not session_id:
-        print_error("session_id is required.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="session_id is required.",
+            next_step="Provide a session_id: ether graph belief <session_id>.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+        return EXIT_USAGE_ERROR
 
     evaluate = bool(getattr(args, "evaluate", False))
 
@@ -396,12 +519,21 @@ async def handle_graph_belief(args: Any, context: CliContext) -> int:
 
                 beliefs = await GraphAnalyticsEngine.evaluate_and_persist(store, session_id)
 
-    if context.is_json:
-        print_json(beliefs)
+    if is_json:
+        emit_success_response(
+            {"session_id": session_id, "total": len(beliefs), "beliefs": beliefs},
+            status="ok" if beliefs else "empty",
+            is_json=True,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     if not beliefs:
-        print("No findings or belief records found for session.")
+        emit_info(
+            "No findings or belief records found for session.",
+            is_json=False,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     headers = ["NODE ID", "CONFIDENCE", "HONEYPOT", "TARPIT", "INDICATORS"]
@@ -416,18 +548,28 @@ async def handle_graph_belief(args: Any, context: CliContext) -> int:
                 ", ".join(b["indicators"]) if b["indicators"] else "none",
             ]
         )
-    print_table(headers, rows)
+    emit_table(headers, rows, is_json=False, is_quiet=is_quiet)
     return EXIT_SUCCESS
 
 
 async def handle_graph_attack_path(args: Any, context: CliContext) -> int:
     """Compute shortest directed attack path between two entity IDs."""
+    is_json, is_quiet = context_modes(context)
     session_id = getattr(args, "session_id", None)
     source_id = getattr(args, "source_id", None)
     target_id = getattr(args, "target_id", None)
     if not session_id or not source_id or not target_id:
-        print_error("session_id, source_id, and target_id are required.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="session_id, source_id, and target_id are required.",
+            next_step="Provide <session_id> <source_id> <target_id>.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+        return EXIT_USAGE_ERROR
 
     async with context.open_store() as store:
         async with store.read_snapshot() as db:
@@ -439,36 +581,48 @@ async def handle_graph_attack_path(args: Any, context: CliContext) -> int:
                 decode_data=store.decode_node_data,
             )
 
-    if context.is_json:
-        print_json(
-            {
-                "session_id": session_id,
-                "source_id": source_id,
-                "target_id": target_id,
-                "found": path is not None,
-                "path": path or [],
-            }
-        )
-        return EXIT_SUCCESS
+    if path:
+        human_lines = [f"[+] Shortest Attack Path ({len(path)} hops):"]
+        for idx, nid in enumerate(path):
+            human_lines.append(f"  {idx + 1}. {nid}")
+        human_text = "\n".join(human_lines)
+    else:
+        human_text = f"[-] No directed attack path found from '{source_id}' to '{target_id}'."
 
-    if not path:
-        print(f"[-] No directed attack path found from '{source_id}' to '{target_id}'.")
-        return EXIT_SUCCESS
-
-    print(f"[+] Shortest Attack Path ({len(path)} hops):")
-    for idx, nid in enumerate(path):
-        print(f"  {idx + 1}. {nid}")
+    emit_success_response(
+        {
+            "session_id": session_id,
+            "source_id": source_id,
+            "target_id": target_id,
+            "found": path is not None,
+            "path": path or [],
+        },
+        human_text=human_text,
+        status="ok" if path else "empty",
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
 async def handle_graph_blast_radius(args: Any, context: CliContext) -> int:
     """Calculate compromise blast radius for a compromised entity node."""
+    is_json, is_quiet = context_modes(context)
     session_id = getattr(args, "session_id", None)
     node_id = getattr(args, "node_id", None)
     max_depth = int(getattr(args, "max_depth", 10))
     if not session_id or not node_id:
-        print_error("session_id and node_id are required.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="session_id and node_id are required.",
+            next_step="Provide <session_id> and <node_id>.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+        return EXIT_USAGE_ERROR
 
     async with context.open_store() as store:
         async with store.read_snapshot() as db:
@@ -479,23 +633,25 @@ async def handle_graph_blast_radius(args: Any, context: CliContext) -> int:
                 max_depth=max_depth,
             )
 
-    if context.is_json:
-        print_json(
-            {
-                "session_id": session_id,
-                "compromised_node_id": node_id,
-                "max_depth": max_depth,
-                "total_affected": len(affected),
-                "affected_entity_ids": affected,
-            }
-        )
-        return EXIT_SUCCESS
-
-    print(
+    human_lines = [
         f"[+] Compromise Blast Radius for '{node_id}' (max_depth={max_depth}): {len(affected)} entity(ies)"
-    )
+    ]
     for nid in affected:
-        print(f"  - {nid}")
+        human_lines.append(f"  - {nid}")
+
+    emit_success_response(
+        {
+            "session_id": session_id,
+            "compromised_node_id": node_id,
+            "max_depth": max_depth,
+            "total_affected": len(affected),
+            "affected_entity_ids": affected,
+        },
+        human_text="\n".join(human_lines),
+        status="ok" if affected else "empty",
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
@@ -503,10 +659,20 @@ async def handle_graph_crown_jewels(args: Any, context: CliContext) -> int:
     """Identify critical crown-jewel assets and topological choke points."""
     from ether.graph.analytics import GraphAnalyticsEngine
 
+    is_json, is_quiet = context_modes(context)
     session_id = getattr(args, "session_id", None)
     if not session_id:
-        print_error("session_id is required.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="session_id is required.",
+            next_step="Provide a session_id: ether graph crown-jewels <session_id>.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+        return EXIT_USAGE_ERROR
 
     critical_types = sorted({"credential.found", *vocab.VULNERABILITIES, vocab.SERVICE, vocab.HOST})
     async with context.open_store() as store:
@@ -523,18 +689,25 @@ async def handle_graph_crown_jewels(args: Any, context: CliContext) -> int:
     analytics = GraphAnalyticsEngine(nodes, edges)
     jewels = analytics.identify_critical_assets()
 
-    if context.is_json:
-        print_json(
+    if is_json:
+        emit_success_response(
             {
                 "session_id": session_id,
                 "total_critical": len(jewels),
                 "crown_jewels": jewels,
-            }
+            },
+            status="ok" if jewels else "empty",
+            is_json=True,
+            is_quiet=is_quiet,
         )
         return EXIT_SUCCESS
 
     if not jewels:
-        print("No critical crown-jewel assets identified in session.")
+        emit_info(
+            "No critical crown-jewel assets identified in session.",
+            is_json=False,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     headers = ["NODE ID", "SCHEMA TYPE", "STATUS"]
@@ -542,12 +715,13 @@ async def handle_graph_crown_jewels(args: Any, context: CliContext) -> int:
         [j.get("id", "")[:12] + "...", j.get("schema_type", ""), j.get("status", "")]
         for j in jewels
     ]
-    print_table(headers, rows)
+    emit_table(headers, rows, is_json=False, is_quiet=is_quiet)
     return EXIT_SUCCESS
 
 
 async def handle_graph_tree(args: Any, context: CliContext) -> int:
     """Render the entire session graph (nodes + edges) as an ASCII hierarchy or JSON."""
+    is_json, is_quiet = context_modes(context)
     include_stale = bool(getattr(args, "include_stale", False))
     unmask = bool(getattr(args, "unmask", False))
 
@@ -573,20 +747,26 @@ async def handle_graph_tree(args: Any, context: CliContext) -> int:
 
     parsed_nodes = [_mask_credential_node(n, unmask=unmask) for n in nodes]
 
-    if context.is_json:
-        print_json(
+    if is_json:
+        emit_success_response(
             {
                 "session_id": session_id,
                 "total_nodes": len(parsed_nodes),
                 "total_edges": len(edges),
                 "nodes": parsed_nodes,
                 "edges": edges,
-            }
+            },
+            status="ok" if parsed_nodes else "empty",
+            is_json=True,
+            is_quiet=is_quiet,
         )
         return EXIT_SUCCESS
 
     if not parsed_nodes:
-        print(f"Session '{session_id}' graph is empty.")
+        emit_info(f"Session '{session_id}' graph is empty.", is_json=False, is_quiet=is_quiet)
+        return EXIT_SUCCESS
+
+    if is_quiet:
         return EXIT_SUCCESS
 
     node_map = {n["id"]: n for n in parsed_nodes}
