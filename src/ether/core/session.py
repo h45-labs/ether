@@ -269,7 +269,11 @@ class ExecutionSession:
         self.store = store if store is not None else GraphStore(":memory:")
         self.gateway = gateway if gateway is not None else PassthroughActionValidator()
         self.registry = registry if registry is not None else ToolRegistry()
-        self.runner = command_runner if command_runner is not None else Executor()
+        self.runner = (
+            command_runner
+            if command_runner is not None
+            else Executor(store=store, settings=getattr(gateway, "settings", None))
+        )
         self.user_env = user_env or os.environ.copy()
         self.user_shell = user_shell or "/bin/bash"
         if data_dir is not None:
@@ -310,7 +314,11 @@ class ExecutionSession:
         if not explicitly provided, eliminating caller assembly boilerplate.
         """
         reg = registry if registry is not None else ToolRegistry()
-        runner = command_runner if command_runner is not None else Executor()
+        runner = (
+            command_runner
+            if command_runner is not None
+            else Executor(store=store, settings=getattr(gateway, "settings", None))
+        )
         gw = gateway if gateway is not None else PassthroughActionValidator()
         return cls(
             store=store,
@@ -561,6 +569,8 @@ class ExecutionSession:
         # 4. Preflight Validation
         try:
             await self.gateway.validate_action(action)
+            if isinstance(self.runner, Executor):
+                self.runner.check_isolation(adapter)
         except Exception as e:
             await self._emit_event(
                 action.action_id, ExecutionFailed(action_id=action.action_id, error=str(e))

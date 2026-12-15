@@ -43,7 +43,8 @@ Process supervision, ring buffer, tarpit guard, pipeline, and privilege settings
 | `container_fallback` | `False` | `ETHER_CONTAINER_FALLBACK` | Dispatch missing host binaries inside a hardened container (env: ETHER_CONTAINER_FALLBACK). |
 | `container_image` | `'ghcr.io/ether/arsenal:0.1.3'` | `ETHER_CONTAINER_IMAGE` | Container image used when container_fallback is enabled (env: ETHER_CONTAINER_IMAGE). |
 | `privilege_drop_caps` | `False` | `ETHER_EXECUTION__PRIVILEGE_DROP_CAPS` | Drop Linux ambient capabilities and set PR_SET_NO_NEW_PRIVS on supervisor execution. |
-| `privilege_use_netns` | `False` | `ETHER_EXECUTION__PRIVILEGE_USE_NETNS` | Wrap scanner subprocesses in rootless unshare network namespaces when supported. |
+| `privilege_use_netns` | `False` | `ETHER_EXECUTION__PRIVILEGE_USE_NETNS` | Require a Linux network namespace with default-deny nftables for subprocesses. |
+| `privilege_netns_allowed_cidrs` | `[]` | `ETHER_EXECUTION__PRIVILEGE_NETNS_ALLOWED_CIDRS` | Explicit destination networks inside the private namespace. No external routes. |
 | `privilege_uds_path` | `None` | `ETHER_EXECUTION__PRIVILEGE_UDS_PATH` | Optional Unix domain socket path for isolated ether-worker execution. |
 
 ## `[gateway]`

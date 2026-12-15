@@ -51,6 +51,13 @@ jobs:
       - name: Run Strict Static Type Check (MyPy)
         run: uv run mypy src/ether
 
+      - name: Verify execution security and isolation
+        env:
+          ETHER_REQUIRE_NETNS_TEST: "1"
+        run: |
+          export HOME="$(mktemp -d)"
+          .venv/bin/python -m pytest -q tests/security --no-cov
+
       - name: Run Targeted Mutation Testing (Tier 1 Core)
         run: uv run python3 tests/mutation/run_mutation_tests.py --target=canonicalize
 

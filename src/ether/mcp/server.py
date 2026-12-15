@@ -47,7 +47,12 @@ class EtherMCPServer(MCPServer):
         self.security_middleware = security_middleware
 
     def sse_app(self, *args: Any, **kwargs: Any) -> Any:
-        app = super().sse_app(*args, **kwargs)
+        return self._secure_transport(super().sse_app(*args, **kwargs))
+
+    def streamable_http_app(self, *args: Any, **kwargs: Any) -> Any:
+        return self._secure_transport(super().streamable_http_app(*args, **kwargs))
+
+    def _secure_transport(self, app: Any) -> Any:
         if self.security_middleware is not None:
             return self.security_middleware.wrap_asgi(app)
         if self.auth_token:

@@ -83,3 +83,25 @@ Ether operates as a headless reactive process supervisor, AST validator, and det
     * **Hardened Container Fallback (`ether.core.container.ContainerizedToolRunner`):** Defaults to `--network=none` (with `--network=bridge` opt-in, never `--network=host`), `--security-opt=no-new-privileges`, `--pids-limit=256`, CPU/memory quotas, and requires `@sha256:` digest-pinned images unless `ETHER_CONTAINER_ALLOW_MUTABLE_TAG=1` is set.
     * **MCP Scoped Authorization (`ether.mcp.security`):** Every MCP tool handler enforces explicit `OperationType` scopes. Static-admin bearer authentication is disabled by default (`MCPSettings.allow_static_admin = False`) and capped by `MCPSettings.static_admin_scopes` when enabled.
     * **Credential Lifecycle & Export Redaction (`ether.graph.crypto` / `ether.graph.store`):** Encrypts credential fields with key-versioned ChaCha20-Poly1305 (`enc:chacha20v1:<key_id>:...`) supporting key rotation, redacts expired credentials (`[EXPIRED]`) on read, and redacts sensitive credential fields (`[REDACTED]`) by default in `GraphStore.export_session()`.
+
+## Execution checks and limits
+
+The [security stabilization tracker](https://github.com/h45-labs/ether/issues/190) records integration status. Check the revision you deploy.
+
+- Configure MCP authentication for HTTP. Both SSE and streamable HTTP apply the configured middleware or bearer token. Configure allowed origins explicitly. Transport checks alone do not enforce ownership of individual sessions.
+- TLS inspection verifies certificates by default. A boolean `verify_tls=false` on `tls_probe` explicitly permits certificate inspection without peer trust. The adapter sends no application data. This exception does not carry into HTTP. The verified HTTP transport uses the requested host for TLS, ignores proxy environment variables and rejects scoped IPv6 URLs without an interface policy.
+- In Linux deployments, `execution.privilege_use_netns=true` requires a fresh user and network namespace for supported subprocesses. It requires user namespaces, `unshare`, `nft`, `ip` and `setpriv`. An empty `execution.privilege_netns_allowed_cidrs` denies all IP output. Entries must be canonical CIDRs. The namespace has only private loopback. An allow rule does not create a network link or route.
+- Namespace setup errors stop the child before the requested command. Shell, container fallback, remote workers and in-process adapter overrides cannot use this mode. Custom SDK runners are a separate trust boundary. The default launch policy alone provides no OS isolation. The namespace does not isolate filesystem access, Unix sockets, process visibility or resource use.
+
+### Verification
+
+Run `ETHER_REQUIRE_NETNS_TEST=1 .venv/bin/python -m pytest -q tests/security --no-cov` with temporary HOME on a capable Linux host. The strict setting fails on missing Linux dependencies. A skipped test cannot establish containment.
+
+| Contract | Offline evidence |
+| --- | --- |
+| HTTP identity, expired grants, origin, scopes and concurrent principal separation | `test_execution_policy.py` |
+| Session visibility and closed-session mutations | `test_execution_policy.py` |
+| Argument forms, validated addresses and TLS verification | `test_execution_policy.py` and `test_policy_contracts.py` |
+| Private namespace, capability removal, denied output and explicit local permission | `test_isolated_network.py` |
+
+These fixtures do not certify multi-tenant deployment. Record missing coverage in [#49](https://github.com/h45-labs/ether/issues/49) and require independent evidence for [M4](https://github.com/h45-labs/ether/issues/188).

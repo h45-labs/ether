@@ -136,6 +136,11 @@ class PipelineEngine:
         if self.validate_stage is None and policy != "unrestricted":
             raise PolicyViolationError("SAFE pipeline execution requires a stage validator.")
 
+        if isinstance(self.command_runner, Executor):
+            for stage in stages:
+                if stage.adapter is not None:
+                    self.command_runner.check_isolation(stage.adapter)
+
         # Single stage or multi-stage pipeline
         # Build stage queues: stage_queues[i] feeds stages[i]
         num_stages = len(stages)

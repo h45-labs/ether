@@ -52,3 +52,5 @@
 - Regenerate the release lockfile after changing the package version. Verify against the intended checkout with frozen mode disabled so UV_PROJECT and UV_FROZEN cannot hide stale data.
 - Use deterministic local resolver fixtures in preflight tests. Public DNS adds unrelated failures.
 - Decode each output stream incrementally and flush at EOF. A multibyte character can span reads. Verify split characters and failed sinks in `tests/unit/test_engine_executor.py`.
+
+- Test request validation and kernel enforcement independently. Require both an allowed and a denied destination in the private namespace.

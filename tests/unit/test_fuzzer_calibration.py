@@ -118,7 +118,9 @@ async def test_calibration_does_not_fetch_out_of_scope_redirect(monkeypatch):
         requests.append(request.url.host)
         return httpx.Response(302, headers={"Location": "https://198.51.100.1/other"})
 
-    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    monkeypatch.setattr(
+        "ether.common.transport._PinnedPoolTransport", lambda pool: httpx.MockTransport(respond)
+    )
     with pytest.raises(PolicyViolationError, match="OUT_OF_SCOPE_CIDR"):
         await calibrate_fuzzer_baseline(
             "https://192.0.2.1", scope=EngagementScope(allowed_cidrs=["192.0.2.0/24"])

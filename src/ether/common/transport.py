@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import ipaddress
 import ssl
 import typing
 import urllib.parse
@@ -40,85 +38,37 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: Optional[str] = None,
         socket_options: Optional[typing.Iterable[Any]] = None,
     ) -> httpcore.AsyncNetworkStream:
+        if "%" in host and ":" in host:
+            raise SSRFPinnedError("Scoped IPv6 URLs require an explicit interface policy")
         verdict = await ScopeValidator.check_destination(
             host,
             scope=self._scope,
+            pin=True,
             policy_is_unrestricted=self._policy_is_unrestricted,
         )
         if not verdict.allowed:
             raise SSRFPinnedError(f"Pinned transport blocked '{host}': {verdict.reason}")
 
-        candidates: list[str] = [host]
-        if ScopeValidator.parse_ip(host) is None:
-            loop = asyncio.get_running_loop()
-            try:
-                infos = await asyncio.wait_for(loop.getaddrinfo(host, None), timeout=1.0)
-                resolved = list(dict.fromkeys(str(info[4][0]) for info in infos if info[4]))
-            except Exception:
-                resolved = []
-            if not resolved:
-                if not self._policy_is_unrestricted:
-                    raise SSRFPinnedError(f"Pinned transport could not resolve '{host}'.")
-            else:
-                for ip_str in resolved:
-                    ip_verdict = ScopeValidator.is_in_scope(
-                        ip_str,
-                        scope=self._scope,
-                        policy_is_unrestricted=self._policy_is_unrestricted,
-                    )
-                    if not ip_verdict.allowed:
-                        raise SSRFPinnedError(
-                            f"Pinned transport blocked resolved IP '{ip_str}' for '{host}': {ip_verdict.reason}"
-                        )
-                v4 = [
-                    ip
-                    for ip in resolved
-                    if isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address)
-                ]
-                v6 = [
-                    ip
-                    for ip in resolved
-                    if isinstance(ipaddress.ip_address(ip), ipaddress.IPv6Address)
-                ]
-                candidates = v4 + v6
-
-        last_err: Optional[Exception] = None
-        for candidate_ip in candidates:
-            try:
-                stream = await self._inner.connect_tcp(
-                    host=candidate_ip,
-                    port=port,
-                    timeout=timeout,
-                    local_address=local_address,
-                    socket_options=socket_options,
-                )
-            except Exception as exc:
-                last_err = exc
-                continue
-
-            peer = stream.get_extra_info("peername")
-            if isinstance(peer, tuple) and peer:
-                peer_ip = str(peer[0]).split("%", 1)[0]
-                if ScopeValidator.parse_ip(candidate_ip) is not None and peer_ip != candidate_ip:
-                    await stream.aclose()
-                    raise SSRFPinnedError(
-                        f"Socket peer IP '{peer_ip}' did not match pinned IP '{candidate_ip}'."
-                    )
-                peer_verdict = ScopeValidator.is_in_scope(
-                    peer_ip,
-                    scope=self._scope,
-                    policy_is_unrestricted=self._policy_is_unrestricted,
-                )
-                if not peer_verdict.allowed:
-                    await stream.aclose()
-                    raise SSRFPinnedError(
-                        f"Socket peer IP '{peer_ip}' blocked by EngagementScope: {peer_verdict.reason}"
-                    )
-            return stream
-
-        if last_err is not None:
-            raise last_err
-        raise SSRFPinnedError(f"Pinned transport failed to connect to '{host}'.")
+        address = verdict.normalized_target
+        if not address or ScopeValidator.parse_ip(address) is None:
+            raise SSRFPinnedError("No validated numeric address")
+        stream = await self._inner.connect_tcp(
+            host=address,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+        peer = stream.get_extra_info("server_addr") or stream.get_extra_info("peername")
+        if (
+            not isinstance(peer, tuple)
+            or not peer
+            or ScopeValidator.parse_ip(str(peer[0]).split("%", 1)[0])
+            != ScopeValidator.parse_ip(address)
+        ):
+            await stream.aclose()
+            raise SSRFPinnedError("Socket peer did not match pinned IP")
+        return stream
 
     async def connect_unix_socket(
         self,
@@ -160,6 +110,8 @@ class _PinnedPoolTransport(httpx.AsyncBaseTransport):
         self._pool = pool
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.scheme not in {"http", "https"}:
+            raise SSRFPinnedError("Unsupported request scheme")
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -170,7 +122,7 @@ class _PinnedPoolTransport(httpx.AsyncBaseTransport):
             ),
             headers=request.headers.raw,
             content=request.stream,
-            extensions=request.extensions,
+            extensions={k: v for k, v in request.extensions.items() if k != "sni_hostname"},
         )
         resp = await self._pool.handle_async_request(req)
         stream = typing.cast(typing.AsyncIterable[bytes], resp.stream)
@@ -239,18 +191,12 @@ class PinnedTransport:
             ssl_context=ssl.create_default_context(),
             policy_is_unrestricted=policy_is_unrestricted,
         )
-        transport: httpx.AsyncBaseTransport
-        if isinstance(httpx.AsyncHTTPTransport, type) and getattr(
-            httpx.AsyncHTTPTransport, "__module__", ""
-        ).startswith("httpx"):
-            transport = _PinnedPoolTransport(pool)
-        else:
-            transport = httpx.AsyncHTTPTransport(verify=True)
-
+        transport = _PinnedPoolTransport(pool)
         return httpx.AsyncClient(
             transport=transport,
             verify=True,
             timeout=timeout,
+            trust_env=False,
             follow_redirects=True,
             max_redirects=max_redirects,
             event_hooks={"response": [_redirect_guard]},
@@ -264,24 +210,20 @@ class PinnedTransport:
         max_redirects: int = 5,
     ) -> httpx.AsyncClient:
         """Create an unverified DNS-pinned httpx.AsyncClient (authorized UNRESTRICTED -k only)."""
+        if not policy_is_unrestricted:
+            raise SSRFPinnedError("TLS verification is required under SAFE")
         effective_scope = scope or EngagementScope()
         _, pool, _redirect_guard = PinnedTransport._create_pinned_parts(
             effective_scope=effective_scope,
             ssl_context=None,
             policy_is_unrestricted=policy_is_unrestricted,
         )
-        transport: httpx.AsyncBaseTransport
-        if isinstance(httpx.AsyncHTTPTransport, type) and getattr(
-            httpx.AsyncHTTPTransport, "__module__", ""
-        ).startswith("httpx"):
-            transport = _PinnedPoolTransport(pool)
-        else:
-            transport = httpx.AsyncHTTPTransport(verify=False)
-
+        transport = _PinnedPoolTransport(pool)
         return httpx.AsyncClient(
             transport=transport,
             verify=False,
             timeout=timeout,
+            trust_env=False,
             follow_redirects=True,
             max_redirects=max_redirects,
             event_hooks={"response": [_redirect_guard]},

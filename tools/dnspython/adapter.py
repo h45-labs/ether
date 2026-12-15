@@ -4,7 +4,7 @@ import json
 import sys
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from ether.common.context import ExecutionContext
+from ether.common.context import ExecutionContext, checked_address
 from ether.registry.adapter import ToolAdapter
 from ether.schemas.base import BaseFinding
 from ether.schemas.dns import DnsRecord
@@ -97,6 +97,7 @@ class DnsPythonAdapter(ToolAdapter):
         resolver.lifetime = timeout
         resolver.timeout = timeout
         if nameserver:
+            nameserver = await checked_address(nameserver, context)
             resolver.nameservers = [nameserver]
 
         await context.spool_line(
@@ -135,13 +136,14 @@ class DnsPythonAdapter(ToolAdapter):
                             f"[-] Failed to discover NS for AXFR: {e}", is_error=True
                         )
                 for ns in ns_servers:
+                    address = await checked_address(ns, context)
                     await context.spool_line(
                         f"[*] Attempting AXFR for {query} against nameserver {ns}..."
                     )
                     try:
                         zone = dns.zone.Zone(query)
                         await dns.asyncquery.inbound_xfr(
-                            where=ns, txn_manager=zone, timeout=timeout
+                            where=address, txn_manager=zone, timeout=timeout
                         )
                         await context.spool_line(
                             f"[+] AXFR SUCCESS: Zone transfer allowed on {ns} for {query}!"

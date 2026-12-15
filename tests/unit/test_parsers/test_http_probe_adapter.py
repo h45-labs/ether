@@ -251,7 +251,7 @@ async def test_http_probe_redirect_to_metadata_blocked(adapter):
         return httpx.Response(200, text="metadata leaked", request=request)
 
     mock_transport = httpx.MockTransport(mock_handler)
-    with patch("httpx.AsyncHTTPTransport", return_value=mock_transport):
+    with patch("ether.common.transport._PinnedPoolTransport", return_value=mock_transport):
         with pytest.raises(PolicyViolationError, match="blocked by SSRF policy"):
             async for _ in adapter.execute_action(target, {}, ctx):
                 pass
@@ -282,7 +282,7 @@ async def test_http_probe_redirect_to_loopback_blocked(adapter):
         return httpx.Response(200, text="internal ok", request=request)
 
     mock_transport = httpx.MockTransport(mock_handler)
-    with patch("httpx.AsyncHTTPTransport", return_value=mock_transport):
+    with patch("ether.common.transport._PinnedPoolTransport", return_value=mock_transport):
         with pytest.raises(PolicyViolationError, match="blocked by SSRF policy"):
             async for _ in adapter.execute_action(target, {}, ctx):
                 pass
@@ -321,7 +321,7 @@ async def test_http_probe_redirect_allowed_unrestricted(adapter):
         )
 
     mock_transport = httpx.MockTransport(mock_handler)
-    with patch("httpx.AsyncHTTPTransport", return_value=mock_transport):
+    with patch("ether.common.transport._PinnedPoolTransport", return_value=mock_transport):
         findings = [f async for f in adapter.execute_action(target, {}, ctx)]
 
     assert len(findings) > 0

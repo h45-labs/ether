@@ -3,7 +3,7 @@
 import asyncio
 from typing import Any, AsyncIterator, Dict, List
 
-from ether.common.context import ExecutionContext
+from ether.common.context import ExecutionContext, checked_address
 from ether.registry.adapter import ToolAdapter
 from ether.schemas.base import BaseFinding
 from ether.schemas.database import DatabaseService
@@ -44,9 +44,10 @@ class PostgresProbeAdapter(ToolAdapter):
         elif "port" in params:
             port = int(params["port"])
 
+        address = await checked_address(host, context)
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port),
+                asyncio.open_connection(address, port),
                 timeout=5.0,
             )
         except Exception as e:
