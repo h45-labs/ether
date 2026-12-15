@@ -85,7 +85,7 @@
       "manifest_sha256": "9c85f68cb348d91a8bf8eb8f21092b239a8ad70536f03193e7525c8a16302f69"
     },
     "nmap": {
-      "adapter_sha256": "7dee5ef89428dbf7909bf232e143b9d420d698bdf5f8ef586e63fbd4897d98ff",
+      "adapter_sha256": "4c50fa880b6349d40e354dcc797c7afe892844db9172c3fb926324423b657aff",
       "manifest_sha256": "f94393b34d45ed5fa1ef766d7b46546516fa3d40ea919072f6dafbf13cb9622e"
     },
     "nuclei": {
@@ -117,7 +117,7 @@
       "manifest_sha256": "1967ebee09e5f558c09915eadbebd8a4a76c3ffd44f268af9832916f8fb7c5c2"
     },
     "stealth_scan": {
-      "adapter_sha256": "c63f685d2efa39febbca8688481a2c283dce39cb9bf3c0bfd71892a0adb5b625",
+      "adapter_sha256": "565a023bc440070575e278b1d92b8d9bc54f755ed24c31a98be5c5065148d767",
       "manifest_sha256": "d470db7908bfab93eac50d8a734a533181099e36faee7965720469708548ab07"
     },
     "subfinder": {

@@ -1,7 +1,7 @@
 """Execution context for unified tool execution across coroutines and subprocesses."""
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 from ether.common.exceptions import PolicyViolationError
 from ether.common.scope import EngagementScope, ScopeValidator
@@ -25,6 +25,8 @@ class ExecutionContext:
     scope: Optional[EngagementScope] = None
 
     evidence_writer: Optional[Any] = None
+    authorized_args: Optional[Tuple[str, ...]] = None
+    extra_args_validator: Optional[Callable[[str, Tuple[str, ...]], None]] = None
 
     async def spool_line(self, line: str, is_error: bool = False) -> None:
         """Stream raw wire or process output text to disk spooler and listeners."""

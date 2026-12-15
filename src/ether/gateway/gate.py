@@ -802,6 +802,27 @@ class ActionGateway:
                 text = text.replace(placeholder, str(val))
         return text
 
+    def validate_adapter_extra_args(self, tool_name: str, extra_args: Sequence[str]) -> None:
+        """Validate adapter-added framing arguments against manifest [flags].allowed under SAFE policy."""
+        from ether.gateway.flags import FlagFirewall, FlagFirewallError
+
+        tool_data = self.registry.get_tool(tool_name)
+        tool_manifest = tool_data.get("manifest") if isinstance(tool_data, dict) else None
+        flags_cfg = getattr(tool_manifest, "flags", None) if tool_manifest is not None else None
+        raw_allowed = getattr(flags_cfg, "allowed", None) if flags_cfg is not None else None
+        if not isinstance(raw_allowed, (list, tuple, set, frozenset)):
+            raise PermissionError(
+                f"Adapter '{tool_name}' introduced unauthorized extra arguments without a manifest [flags].allowed contract."
+            )
+        try:
+            FlagFirewall(registry=self.registry).validate_arguments(
+                tool_name, list(extra_args), GatePolicy.SAFE
+            )
+        except FlagFirewallError as exc:
+            raise PermissionError(
+                f"Adapter '{tool_name}' introduced unauthorized extra arguments: {exc}"
+            ) from exc
+
     async def authorize_request(
         self,
         request: ImmutableExecutionRequest,

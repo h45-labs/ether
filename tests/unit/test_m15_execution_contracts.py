@@ -1351,3 +1351,236 @@ async def test_evidence_and_admin_capabilities_enforced_independently(tmp_path):
         assert admin_gw.get_audit_records()[-1].operation == Capability.ADMIN
     finally:
         await store.close()
+
+
+# ---------------------------------------------------------------------------
+# #155: Post-Transformation Enforcement & Subprocess Recording Fake
+# ---------------------------------------------------------------------------
+
+
+class _FakeStream:
+    async def read(self, _n: int = 65536) -> bytes:
+        return b""
+
+
+class _FakeSubprocess:
+    def __init__(self) -> None:
+        self.stdout = _FakeStream()
+        self.stderr = _FakeStream()
+        self.returncode = 0
+        self.pid = 42424
+
+    async def wait(self) -> int:
+        return 0
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_post_transformation_vector_preserved_through_executor_subprocess(
+    monkeypatch, tmp_path
+):
+    """Verify final argument vector after adapter transformations reaches subprocess intact."""
+    import asyncio
+    from typing import Dict
+
+    from ether.core.executor import Executor
+    from ether.core.session import ExecutionSession
+    from ether.registry.adapter import ToolAdapter
+    from ether.registry.registry import ToolRegistry
+    from ether.schemas.base import BaseFinding
+    from ether.schemas.network import NetworkHost
+    from tools.nmap.adapter import _build_stage2_flags, _strip_version_flags
+    from tools.stealth_scan.adapter import StealthScanAdapter
+
+    monkeypatch.setenv("PATH", "/nonexistent")
+
+    recorded_execs: list[tuple[str, ...]] = []
+
+    async def fake_create_subprocess_exec(*cmd, **kwargs):
+        recorded_execs.append(tuple(cmd))
+        return _FakeSubprocess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    vector = ("-v", "", "   ", "hello   world", "tést—unicode", "-v", "--", "-p", "80")
+    host = NetworkHost.create(ip="192.0.2.20")
+
+    # 1. ToolAdapter.normalize_flags & expand_flag_macros preserve empty, whitespace, Unicode, order, repetitions
+    class BoundaryAdapter(ToolAdapter):
+        name = "boundary_tool"
+
+        def validate_install(self) -> bool:
+            return True
+
+        def build_command(self, target: BaseFinding, params: Dict[str, Any]) -> List[str]:
+            flags = self.expand_flag_macros(self.normalize_flags(params), target)
+            return ["boundary_tool", *flags]
+
+        async def parse_output(self, raw_stdout: str, target: BaseFinding, context=None):
+            if False:
+                yield target
+
+    adapter = BoundaryAdapter()
+    assert adapter.normalize_flags({"flags": list(vector)}) == list(vector)
+
+    # StealthScanAdapter must not re-split list flags via shlex
+    stealth = StealthScanAdapter()
+    stealth_cmd = stealth.build_command(host, {"flags": ["--mode", "syn", "--ports", "80,443"]})
+    assert stealth_cmd == ["stealth_scan", "--mode", "syn", "--ports", "80,443", "192.0.2.20"]
+
+    # 2. Direct Executor.run_tool with authorized_args delivers exact boundary vector
+    executor = Executor()
+    async for _ in executor.run_tool(
+        adapter,
+        host,
+        {"flags": list(vector)},
+        task_id="t-boundary",
+        authorized_args=vector,
+    ):
+        pass
+    assert recorded_execs[-1] == ("boundary_tool", *vector)
+
+    # 3. Full ExecutionSession -> Executor -> subprocess path with NmapAdapter (including -sV + broad ports)
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("W")
+        sess_id = await store.create_session(ws_id, "S")
+        reg = ToolRegistry("tools")
+        reg.load_tools()
+        nmap_adapter = reg.get_tool("nmap")["adapter"]
+        monkeypatch.setattr(nmap_adapter, "validate_install", lambda: True)
+        gw = ActionGateway(reg, store=store, policy=GatePolicy.SAFE)
+        exec_sess = ExecutionSession.create(
+            store, gateway=gw, registry=reg, data_dir=str(tmp_path / "sess")
+        )
+        svc = SupervisedExecutionService(gw, store, execution_session=exec_sess)
+        op_caller = CallerIdentity.local_cli("alice")
+
+        # Nmap two-stage flags (-sV + broad -p 1-1000) must NOT be rewritten when authorized_args is set
+        nmap_flags = ["-sV", "-p", "1-1000"]
+        res = await svc.execute_tool(
+            "nmap",
+            "192.0.2.20",
+            arguments={"flags": nmap_flags},
+            session_id=sess_id,
+            caller=op_caller,
+        )
+        assert res["is_error"] is False, res
+        dispatched_cmd = recorded_execs[-1]
+        assert dispatched_cmd[0] == "nmap"
+        # Exact contiguous authorized_args preserved inside nmap command
+        assert any(
+            dispatched_cmd[i : i + len(nmap_flags)] == tuple(nmap_flags)
+            for i in range(1, len(dispatched_cmd) - len(nmap_flags) + 1)
+        )
+        # Stage 1/Stage 2 mutations of authorized_args would be rejected if attempted directly
+        for mutated in (_strip_version_flags(nmap_flags), _build_stage2_flags(nmap_flags, [80])):
+            before = len(recorded_execs)
+            with pytest.raises(PermissionError, match="do not preserve authorized_args"):
+                async for _ in executor.run_tool(
+                    nmap_adapter,
+                    host,
+                    {"flags": mutated},
+                    task_id="t-stage-mutated",
+                    authorized_args=tuple(nmap_flags),
+                ):
+                    pass
+            assert len(recorded_execs) == before
+    finally:
+        await store.close()
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_post_transformation_mismatch_rejected_before_process_creation(monkeypatch):
+    """Verify any post-transformation boundary drift or flag injection is rejected before subprocess."""
+    import asyncio
+    from typing import Dict
+
+    from ether.core.executor import Executor
+    from ether.registry.adapter import ToolAdapter
+    from ether.schemas.base import BaseFinding
+    from ether.schemas.network import NetworkHost
+
+    monkeypatch.setenv("PATH", "/nonexistent")
+
+    spawned: list[tuple[str, ...]] = []
+
+    async def fake_create_subprocess_exec(*cmd, **kwargs):
+        spawned.append(tuple(cmd))
+        return _FakeSubprocess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    host = NetworkHost.create(ip="192.0.2.30")
+    executor = Executor()
+    authorized = ("-v", "", "hello   world", "tést—unicode", "-v", "--", "-p", "80")
+
+    class MutatingAdapter(ToolAdapter):
+        name = "mutating_tool"
+
+        def __init__(self, transform):
+            self._transform = transform
+
+        def validate_install(self) -> bool:
+            return True
+
+        def build_command(self, target: BaseFinding, params: Dict[str, Any]) -> List[str]:
+            return self._transform(list(params.get("flags", [])))
+
+        async def parse_output(self, raw_stdout: str, target: BaseFinding, context=None):
+            if False:
+                yield target
+
+    bad_transforms = [
+        # Drops empty value ""
+        lambda f: ["mutating_tool", *[x for x in f if x != ""]],
+        # Splits whitespace inside element
+        lambda f: ["mutating_tool", *[part for x in f for part in (x.split() if x else [""])]],
+        # Deduplicates repeated "-v"
+        lambda f: ["mutating_tool", *dict.fromkeys(f)],
+        # Reorders arguments
+        lambda f: ["mutating_tool", *reversed(f)],
+        # Drops "--" option boundary
+        lambda f: ["mutating_tool", *[x for x in f if x != "--"]],
+        # Alters Unicode
+        lambda f: ["mutating_tool", *[x.replace("é", "e") for x in f]],
+        # Injects unauthorized flag after authorized_args
+        lambda f: ["mutating_tool", *f, "--unauthorized"],
+        # Injects unauthorized flag before authorized_args
+        lambda f: ["mutating_tool", "--script=evil", *f],
+        # Injects control character (NUL/LF)
+        lambda f: ["mutating_tool", *f[:-1], f[-1] + "\n--evil"],
+    ]
+
+    for transform in bad_transforms:
+        with pytest.raises(PermissionError):
+            async for _ in executor.run_tool(
+                MutatingAdapter(transform),
+                host,
+                {"flags": list(authorized)},
+                task_id="t-reject",
+                authorized_args=authorized,
+            ):
+                pass
+        assert spawned == []
+
+    # Shell execution must also be rejected when authorized_args is enforced
+    with pytest.raises(PermissionError, match="Shell execution is disallowed"):
+        async for _ in executor.run_tool(
+            MutatingAdapter(lambda f: ["mutating_tool", *f]),
+            host,
+            {"flags": list(authorized)},
+            task_id="t-shell-reject",
+            use_shell=True,
+            authorized_args=authorized,
+        ):
+            pass
+    assert spawned == []

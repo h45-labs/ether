@@ -10,7 +10,7 @@ import sqlite3
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Coroutine, Dict, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Coroutine, Dict, Optional, Sequence, Tuple
 
 from ether.common import strip_ansi
 from ether.common.evidence import EvidenceCaptureWriter
@@ -155,6 +155,75 @@ class ExecutorRunOutcome:
     capture_complete: bool = True
 
 
+def _verify_post_transform_command(
+    adapter: ToolAdapter,
+    command: Sequence[Any],
+    authorized_args: Tuple[str, ...],
+    *,
+    use_shell: bool = False,
+    extra_args_validator: Optional[Callable[[str, Tuple[str, ...]], None]] = None,
+) -> Tuple[str, ...]:
+    """Verify post-transformation command preserves exact authorized_args boundaries."""
+    if use_shell:
+        raise PermissionError("Shell execution is disallowed when authorized_args is enforced.")
+    if not isinstance(command, (list, tuple)) or len(command) < 1:
+        raise PermissionError("Adapter produced an empty or invalid command vector.")
+
+    validated_cmd: list[str] = []
+    for idx, item in enumerate(command):
+        if not isinstance(item, str):
+            raise PermissionError(
+                f"Post-transformation command element {idx} must be a string, got {type(item).__name__}."
+            )
+        if "\x00" in item or "\r" in item or "\n" in item:
+            raise PermissionError(
+                f"Post-transformation command element {idx} contains disallowed control characters."
+            )
+        validated_cmd.append(item)
+
+    if not validated_cmd[0]:
+        raise PermissionError("Post-transformation command executable cannot be empty.")
+
+    cmd_args = tuple(validated_cmd[1:])
+    if cmd_args == authorized_args:
+        return tuple(validated_cmd)
+
+    n = len(authorized_args)
+    if n == 0:
+        extra_candidates: list[Tuple[str, ...]] = [cmd_args]
+    else:
+        extra_candidates = [
+            cmd_args[:start] + cmd_args[start + n :]
+            for start in range(len(cmd_args) - n + 1)
+            if cmd_args[start : start + n] == authorized_args
+        ]
+        if not extra_candidates:
+            raise PermissionError(
+                "Post-transformation command arguments do not preserve authorized_args."
+            )
+
+    tool_name = getattr(adapter, "name", "") or adapter.__class__.__name__
+    if extra_args_validator is None:
+        raise PermissionError(
+            f"Adapter '{tool_name}' introduced unauthorized arguments beyond authorized_args."
+        )
+
+    last_err: Optional[Exception] = None
+    for extra in extra_candidates:
+        if not extra:
+            return tuple(validated_cmd)
+        try:
+            extra_args_validator(tool_name, extra)
+            return tuple(validated_cmd)
+        except PermissionError as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    raise PermissionError(
+        f"Adapter '{tool_name}' introduced unauthorized arguments beyond authorized_args."
+    )
+
+
 class Executor:
     """Executes tools and manages their lifecycle and output persistence."""
 
@@ -239,6 +308,8 @@ class Executor:
         on_error_output: Optional[Callable[[str], Any]] = None,
         timeout_seconds: Optional[int] = None,
         evidence_writer: Optional[EvidenceCaptureWriter] = None,
+        authorized_args: Optional[Tuple[str, ...]] = None,
+        extra_args_validator: Optional[Callable[[str, Tuple[str, ...]], None]] = None,
     ) -> AsyncIterator[BaseFinding]:
         """Execute a tool adapter via CommandRunner protocol."""
         async for finding in self.run_tool(
@@ -255,6 +326,8 @@ class Executor:
             on_error_output=on_error_output,
             timeout_seconds=timeout_seconds,
             evidence_writer=evidence_writer,
+            authorized_args=authorized_args,
+            extra_args_validator=extra_args_validator,
         ):
             yield finding
 
@@ -300,11 +373,23 @@ class Executor:
         timeout_seconds: Optional[int] = None,
         log_file_path: Optional[str] = None,
         evidence_writer: Optional[EvidenceCaptureWriter] = None,
+        authorized_args: Optional[Tuple[str, ...]] = None,
+        extra_args_validator: Optional[Callable[[str, Tuple[str, ...]], None]] = None,
     ) -> AsyncIterator[BaseFinding]:
         """
         Execute a tool adapter against a target finding and yield findings.
         """
         command = adapter.build_command(target, params)
+        if authorized_args is not None:
+            command = list(
+                _verify_post_transform_command(
+                    adapter,
+                    command,
+                    authorized_args,
+                    use_shell=use_shell,
+                    extra_args_validator=extra_args_validator,
+                )
+            )
         use_container = ContainerizedToolRunner.should_use_container(
             command[0] if command else "", getattr(adapter, "execution_tier", None)
         )

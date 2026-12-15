@@ -104,6 +104,8 @@ class ToolAdapter(ABC):
             await context.spool_line(chunk, is_error=True)
 
         capture = getattr(context, "evidence_writer", None)
+        auth_args = getattr(context, "authorized_args", None)
+        extra_validator = getattr(context, "extra_args_validator", None)
         async for finding in context.runner.run(
             adapter=self,
             target=target,
@@ -117,19 +119,21 @@ class ToolAdapter(ABC):
             on_error_output=_on_stderr,
             timeout_seconds=context.timeout_seconds,
             **({"evidence_writer": capture} if capture is not None else {}),
+            **({"authorized_args": auth_args} if auth_args is not None else {}),
+            **({"extra_args_validator": extra_validator} if extra_validator is not None else {}),
         ):
             yield finding
 
     @staticmethod
     def normalize_flags(params: Optional[Dict[str, Any]]) -> List[str]:
-        """Normalize params['flags'] into a clean List[str] vector."""
+        """Normalize params['flags'] into a clean List[str] vector without altering list boundaries."""
         import shlex
 
         if not params:
             return []
         raw = params.get("flags", [])
         if isinstance(raw, (list, tuple)):
-            return [str(f) for f in raw if str(f).strip()]
+            return [str(f) for f in raw]
         if isinstance(raw, str) and raw.strip():
             return shlex.split(raw.strip())
         return []

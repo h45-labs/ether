@@ -336,6 +336,8 @@ class NmapAdapter(ToolAdapter):
         async def _on_stderr(chunk: str) -> None:
             await context.spool_line(chunk, is_error=True)
 
+        auth_args = getattr(context, "authorized_args", None)
+        extra_validator = getattr(context, "extra_args_validator", None)
         timed_out = False
         try:
             async for finding in context.runner.run(
@@ -350,6 +352,10 @@ class NmapAdapter(ToolAdapter):
                 on_output=_on_stdout,
                 on_error_output=_on_stderr,
                 timeout_seconds=timeout_seconds,
+                **({"authorized_args": auth_args} if auth_args is not None else {}),
+                **(
+                    {"extra_args_validator": extra_validator} if extra_validator is not None else {}
+                ),
             ):
                 seen_ids.add(_finding_key(finding))
                 yielded.append(finding)
@@ -387,7 +393,9 @@ class NmapAdapter(ToolAdapter):
             )
 
         flags = self.normalize_flags(params)
-        if not _should_use_two_stage(flags):
+        if getattr(context, "authorized_args", None) is not None or not _should_use_two_stage(
+            flags
+        ):
             findings, _, _ = await self._run_stage(
                 target=target,
                 params=params,

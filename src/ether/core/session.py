@@ -1352,6 +1352,16 @@ class ExecutionSession:
         raw_policy = getattr(self.gateway, "policy", "safe")
         policy_str = str(getattr(raw_policy, "value", raw_policy))
 
+        extra_args_validator: Optional[Callable[[str, Tuple[str, ...]], None]] = None
+        if isinstance(self.runner, Executor):
+            validate_extra = getattr(self.gateway, "validate_adapter_extra_args", None)
+            if validate_extra is not None:
+
+                def _validate_extra(_name: str, extra: Tuple[str, ...]) -> None:
+                    validate_extra(action.tool_name, extra)
+
+                extra_args_validator = _validate_extra
+
         exec_context = ExecutionContext(
             action_id=str(action.action_id),
             session_id=str(action.session_id),
@@ -1367,6 +1377,8 @@ class ExecutionSession:
             if isinstance(self.runner, Executor)
             else None,
             scope=getattr(self.gateway, "scope", None),
+            authorized_args=(action.authorized_args if isinstance(self.runner, Executor) else None),
+            extra_args_validator=extra_args_validator,
         )
 
         err_msg = None
