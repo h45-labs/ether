@@ -32,6 +32,6 @@ For errors, use `code`, `phase`, `correlation_id` and `next_step`. Examples incl
 
 ## Caller and session boundaries
 
-The CLI represents a local human, the in-process SDK an integration and local MCP stdio an agent. Remote MCP requires authenticated context. A session allowlist narrows access independently of operation scope. A caller with several allowed sessions and no configured default must select a session explicitly. Session-scoped log reads require attributable history or a full action identifier in the authorized directory. Legacy shortened filenames remain available only for unrestricted session lookup.
+The CLI represents a local OS user (`local_os_user` trust source, no hosted login), the in-process SDK an integration and local MCP stdio an agent. Automated or delegated CLI invocations (`--automated`, `--principal-type`, `--delegated-by`, or `CI`/`ETHER_AUTOMATED`/`ETHER_DELEGATED_BY`) drop direct human privileges (`is_human_direct=False`) and cannot escalate to unrestricted/shell execution. Remote MCP requires authenticated context. A session allowlist narrows access independently of operation scope. A caller with several allowed sessions and no configured default must select a session explicitly. Session-scoped log reads require attributable history or a full action identifier in the authorized directory. Legacy shortened filenames remain available only for unrestricted session lookup.
 
 See `tests/unit/test_interface_parity.py` and `tests/security/test_mcp_session_authorization.py` for the synthetic success and denial matrix.

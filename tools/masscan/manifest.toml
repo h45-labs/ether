@@ -29,5 +29,13 @@ allowed = ["-p80,443,8080", "--rate", "-oJ", "-", "-oG", "-oX", "-p"]
 blocked = ["-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-p" = "port_spec"
+"--rate" = "int:1:10000000"
+"-oJ" = "string"
+"-oG" = "string"
+"-oX" = "string"
+"-p80,443,8080" = "none"
+
 [profiles]
 fast = ["-p80,443,8080", "--rate=1000", "-oJ", "-"]

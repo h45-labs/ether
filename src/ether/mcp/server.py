@@ -21,7 +21,7 @@ from ether.common import sanitize_untrusted_output
 from ether.common.diagnostics import failure, from_exception
 from ether.common.forensic_log import ForensicLogManager
 from ether.drift.engine import audit_drift as run_audit_drift
-from ether.gateway.gate import ActionGateway, GatePolicy
+from ether.gateway.gate import ActionGateway, ActionValidationError, GatePolicy
 from ether.gateway.preflight import get_tool_target_guidance
 from ether.graph.analytics import GraphAnalyticsEngine
 from ether.graph.query import (
@@ -70,6 +70,8 @@ class EtherMCPServer(MCPServer):
             cause = exc.__cause__ or exc
             if isinstance(exc, ToolError) and cause is exc:
                 payload = failure("INVALID_ARGUMENT")
+            elif isinstance(cause, ActionValidationError):
+                payload = failure("SCOPE_BLOCKED")
             else:
                 payload = from_exception(cause if isinstance(cause, Exception) else exc)
             logger.warning("MCP failure %s (%s)", payload["correlation_id"], type(cause).__name__)
@@ -439,6 +441,7 @@ def create_mcp_server(
         arguments: Optional[Dict[str, Any]] = None,
         session_id: Optional[str] = None,
         timeout_seconds: Union[int, float] = 120,
+        wait_timeout_seconds: Optional[Union[int, float]] = None,
         include_raw: bool = False,
     ) -> str:
         """Execute a security tool action under process supervision and policy gating.
@@ -449,7 +452,8 @@ def create_mcp_server(
             profile: Optional manifest preset profile ('fast', 'standard', 'deep').
             arguments: Tool parameters or flags (e.g. {"flags": ["-sV", "-p80"]}).
             session_id: Target investigation session ID.
-            timeout_seconds: Seconds to await execution before detaching to background (default: 120).
+            timeout_seconds: Subprocess execution timeout in seconds (default: 120).
+            wait_timeout_seconds: Optional caller wait deadline in seconds before detaching to background.
             include_raw: Whether to include sanitized untrusted stdout inside <untrusted_scan_output> tags.
         """
         from ether.mcp.security import (
@@ -480,6 +484,7 @@ def create_mcp_server(
             arguments=arguments,
             session_id=sess_id,
             timeout_seconds=timeout_seconds,
+            wait_timeout_seconds=wait_timeout_seconds,
             include_raw=include_raw,
             profile=profile,
             caller=caller,
@@ -527,7 +532,19 @@ def create_mcp_server(
         if job_session_id is None and auth is not None and auth.allowed_sessions is not None:
             raise AuthError("Cannot verify action ownership.", status_code=403)
         success = await exec_sess.kill_job(act_uuid)
-        return _compact_json({"action_id": action_id, "aborted": success})
+        sess_for_diff = str(job_session_id) if job_session_id is not None else default_session_id
+        diff: Dict[str, Any] = {}
+        if sess_for_diff:
+            compiler = GraphTelemetryCompiler(store, sess_for_diff, execution_session=exec_sess)
+            diff = await compiler.compute_graph_diff(action_id=action_id)
+        return _compact_json(
+            {
+                "action_id": action_id,
+                "aborted": success,
+                "diff": diff,
+                "findings_count": diff.get("total_delta_count", 0) if diff else 0,
+            }
+        )
 
     @server.tool()
     async def search_tools(

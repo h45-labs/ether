@@ -28,3 +28,7 @@ default_timeout_sec = 120.0
 allowed = ["-p", "--port"]
 blocked = ["-oG", "-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
+
+[flags.value_types]
+"-p" = "port"
+"--port" = "port"

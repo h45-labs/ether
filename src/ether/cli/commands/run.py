@@ -72,6 +72,8 @@ async def handle_run(args: Any, context: CliContext) -> int:
         if timeout_arg is not None
         else context.settings.execution.default_timeout_sec
     )
+    wait_timeout_arg = getattr(args, "wait_timeout", None)
+    wait_timeout_seconds = float(wait_timeout_arg) if wait_timeout_arg is not None else None
 
     async with context.open_store() as store:
         gateway.store = store
@@ -90,17 +92,21 @@ async def handle_run(args: Any, context: CliContext) -> int:
         def _chunk_cb(text: str) -> None:
             emit_chunk(text, is_json=is_json, is_quiet=is_quiet)
 
-        result = await service.execute_tool(
-            tool_name=tool_name,
-            target=target,
-            arguments={"flags": flags},
-            session_id=session_id,
-            timeout_seconds=timeout_seconds,
-            include_raw=True,
-            chunk_callback=_chunk_cb,
-            profile=profile,
-            caller=cli_caller,
-        )
+        try:
+            result = await service.execute_tool(
+                tool_name=tool_name,
+                target=target,
+                arguments={"flags": flags},
+                session_id=session_id,
+                timeout_seconds=timeout_seconds,
+                wait_timeout_seconds=wait_timeout_seconds,
+                include_raw=True,
+                chunk_callback=_chunk_cb,
+                profile=profile,
+                caller=cli_caller,
+            )
+        finally:
+            await service.exec_sess.shutdown(timeout_seconds=2.0)
 
         if result.get("is_error"):
             exit_code = _resolve_error_exit_code(result)
@@ -121,18 +127,22 @@ async def handle_run(args: Any, context: CliContext) -> int:
 
         if result.get("status") == "running":
             if is_json:
-                emit_json_response(
-                    {
-                        "is_error": False,
-                        "action_id": result.get("action_id"),
-                        "session_id": result.get("session_id"),
-                        "tool_name": tool_name,
-                        "status": "running",
-                        "exit_code": EXIT_SUCCESS,
-                        "message": result.get("message"),
-                        "tokens_consumed": result.get("tokens_consumed", 0),
-                    }
-                )
+                running_payload: dict[str, Any] = {
+                    "is_error": False,
+                    "action_id": result.get("action_id"),
+                    "session_id": result.get("session_id"),
+                    "tool_name": tool_name,
+                    "status": "running",
+                    "exit_code": EXIT_SUCCESS,
+                    "message": result.get("message"),
+                    "tokens_consumed": result.get("tokens_consumed", 0),
+                }
+                if "timeout_type" in result:
+                    running_payload["timeout_type"] = result["timeout_type"]
+                if "diff" in result:
+                    running_payload["diff"] = result["diff"]
+                    running_payload["findings_count"] = result.get("findings_count", 0)
+                emit_json_response(running_payload)
             else:
                 emit_info(
                     f"\n[*] {result.get('message')}",

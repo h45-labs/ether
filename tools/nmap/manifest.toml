@@ -37,6 +37,36 @@ allowed = ["-sV", "-Pn", "-sS", "--top-ports", "-sC", "-p-", "-T4", "-sU", "-O",
 blocked = ["--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-p" = "port_spec"
+"--top-ports" = "int:1:65535"
+"-T" = "int:0:5"
+"-oX" = "string"
+"-oN" = "string"
+"-oG" = "string"
+"-oA" = "string"
+"-sV" = "none"
+"-Pn" = "none"
+"-sS" = "none"
+"-sC" = "none"
+"-p-" = "none"
+"-sU" = "none"
+"-O" = "none"
+"--noninteractive" = "none"
+"-sT" = "none"
+"-A" = "none"
+"-F" = "none"
+"-n" = "none"
+"-v" = "none"
+"-vv" = "none"
+"--open" = "none"
+"--reason" = "none"
+"-T1" = "none"
+"-T2" = "none"
+"-T3" = "none"
+"-T4" = "none"
+"-T5" = "none"
+
 [profiles]
 fast = ["-sV"]
 standard = ["-sV", "-Pn"]

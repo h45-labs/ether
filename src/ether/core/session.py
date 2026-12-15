@@ -1373,7 +1373,7 @@ class ExecutionSession:
         cancelled = False
         timed_out = False
         finding_buffer: List[BaseFinding] = []
-        last_flush = asyncio.get_event_loop().time()
+        last_flush = 0.0
 
         async def flush_findings() -> None:
             nonlocal last_flush, findings_persisted, persistence_failed
@@ -1479,6 +1479,12 @@ class ExecutionSession:
             return True
         if task and not task.done():
             task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                logger.debug("Cancelled task %s finished/timed out during kill_job", action_id)
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("Task %s raised during kill_job cleanup: %s", action_id, exc)
         else:
             self._terminal_emitted.add(action_id)
             job.status = JobStatusEnum.FAILED

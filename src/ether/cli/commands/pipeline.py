@@ -2,20 +2,42 @@
 
 from typing import Any
 
-from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
-from ether.cli.formatters import print_error, print_json
+from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, EXIT_USAGE_ERROR, CliContext
+from ether.cli.formatters import print_json
+from ether.cli.output import emit_error_response, emit_json_response
 from ether.gateway.gate import ActionGateway, GatePolicy
 from ether.services.execution import SupervisedExecutionService
 
 
+def _resolve_pipeline_exit_code(result: dict[str, Any]) -> int:
+    if (
+        result.get("exit_code") == EXIT_USAGE_ERROR
+        or result.get("error_category") == "INVALID_ARGUMENT"
+    ):
+        return EXIT_USAGE_ERROR
+    return EXIT_RUNTIME_ERROR
+
+
 async def handle_pipeline_run(args: Any, context: CliContext) -> int:
     """Execute declarative pipeline string and stream results."""
+    is_json = context.is_json
+    is_quiet = getattr(context, "is_quiet", False)
     expression = getattr(args, "expression", None)
     if not expression:
-        print_error(
-            "Pipeline expression is required (e.g. 'subfinder(target=example.com) | dnspython | http_probe')."
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="InvalidPipeline",
+            phase="input",
+            message=(
+                "Pipeline expression is required "
+                "(e.g. 'subfinder(target=example.com) | dnspython | http_probe')."
+            ),
+            next_step="Provide a pipeline expression to execute.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
         )
-        return EXIT_RUNTIME_ERROR
+        return EXIT_USAGE_ERROR
 
     session_id = getattr(args, "session", None) or getattr(args, "session_id", None)
     registry = context.get_registry()
@@ -34,11 +56,21 @@ async def handle_pipeline_run(args: Any, context: CliContext) -> int:
         )
 
         if result.get("is_error"):
-            if context.is_json:
-                print_json(result)
+            exit_code = _resolve_pipeline_exit_code(result)
+            if is_json:
+                emit_json_response({**result, "status": "error", "exit_code": exit_code})
             else:
-                print_error(result["message"] + " " + result["next_step"])
-            return EXIT_RUNTIME_ERROR
+                emit_error_response(
+                    code=str(result.get("error_category") or "INTERNAL_ERROR"),
+                    error=str(result.get("error") or ""),
+                    phase=result.get("phase"),
+                    message=str(result.get("message") or "Pipeline execution failed."),
+                    next_step=result.get("next_step") or result.get("remediation"),
+                    exit_code=exit_code,
+                    is_json=False,
+                    is_quiet=is_quiet,
+                )
+            return exit_code
 
     print_json(
         {

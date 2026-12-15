@@ -37,6 +37,15 @@ allowed = ["-u", "-w", "-t", "-x", "-s", "-b", "--exclude-length"]
 blocked = ["-oG", "-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-u" = "url"
+"-w" = "wordlist"
+"-t" = "int:1:1000"
+"-x" = "string"
+"-s" = "string"
+"-b" = "string"
+"--exclude-length" = "string"
+
 [profiles]
 fast = ["dir", "-u", "{url}", "-w", "{wordlist:common_dirs}"]
 standard = ["dir", "-u", "{url}", "-w", "{wordlist:common_dirs}", "-t", "50"]

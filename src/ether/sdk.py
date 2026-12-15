@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Union
+from uuid import UUID
 
 from ether import paths
 from ether.config import EtherSettings
@@ -80,11 +81,12 @@ class Ether:
 
         store = GraphStore(resolved_db, settings=cfg)
         await store.initialize()
+        instance: Optional[Ether] = None
         try:
             if session_id is None:
                 _, session_id = await store.get_or_create_default_session()
             gw = ActionGateway(registry=reg, store=store, policy=gate_policy, settings=cfg)
-            yield cls(
+            instance = cls(
                 store=store,
                 registry=reg,
                 gateway=gw,
@@ -92,7 +94,10 @@ class Ether:
                 session_id=session_id,
                 caller=caller,
             )
+            yield instance
         finally:
+            if instance is not None:
+                await instance.exec_session.shutdown()
             await store.close()
 
     def search_tools(
@@ -117,6 +122,7 @@ class Ether:
         profile: Optional[str] = None,
         flags: Optional[Sequence[str]] = None,
         timeout_seconds: Optional[float] = None,
+        wait_timeout_seconds: Optional[float] = None,
         include_raw: bool = False,
         session_id: Optional[str] = None,
         caller: Optional[CallerIdentity] = None,
@@ -134,10 +140,45 @@ class Ether:
             arguments=arguments,
             session_id=session_id or self.session_id,
             timeout_seconds=timeout,
+            wait_timeout_seconds=wait_timeout_seconds,
             include_raw=include_raw,
             profile=profile,
             caller=caller or self.caller,
         )
+
+    async def abort(
+        self,
+        action_id: str,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Abort an active execution by action ID and return any partial graph diff."""
+        try:
+            act_uuid = UUID(action_id)
+        except ValueError:
+            return {
+                "action_id": action_id,
+                "aborted": False,
+                "is_error": True,
+                "error": "InvalidActionId",
+                "message": f"Invalid action UUID: '{action_id}'",
+            }
+        success = await self.exec_session.kill_job(act_uuid)
+        sid = session_id or self.session_id or ""
+        diff = await self.diff(action_id=action_id, session_id=sid) if sid else {}
+        return {
+            "action_id": action_id,
+            "session_id": sid,
+            "aborted": success,
+            "diff": diff,
+            "findings_count": diff.get("total_delta_count", 0) if diff else 0,
+        }
+
+    kill = abort
+
+    async def close(self) -> None:
+        """Shutdown active executions and close the underlying graph store."""
+        await self.exec_session.shutdown()
+        await self.store.close()
 
     async def pipeline(
         self,
@@ -188,6 +229,7 @@ class Ether:
     ) -> Dict[str, Any]:
         """Return the full entity graph (nodes and edges) for the session."""
         sid = session_id or self.session_id or ""
+        # ether-allow-full-load: cold-path full session graph export
         nodes, edges = await self.store.get_graph(sid, include_stale=include_stale)
         return {
             "session_id": sid,

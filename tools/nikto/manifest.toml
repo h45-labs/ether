@@ -37,6 +37,12 @@ allowed = ["-h", "-p", "-ssl", "-Tuning"]
 blocked = ["-oG", "-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-h" = "target"
+"-p" = "port_spec"
+"-ssl" = "none"
+"-Tuning" = "string"
+
 [profiles]
 fast = ["-h", "{target}"]
 standard = ["-h", "{target}", "-p", "{port}"]

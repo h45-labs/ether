@@ -37,6 +37,18 @@ allowed = ["-u", "-w", "-mc", "-H", "-e", "-rate", "-p", "-fs", "-of", "-o"]
 blocked = ["-oG", "-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-u" = "url"
+"-w" = "wordlist"
+"-mc" = "string"
+"-H" = "string"
+"-e" = "string"
+"-rate" = "int:1:100000"
+"-p" = "string"
+"-fs" = "string"
+"-of" = "enum:json,ejson,html,md,csv,ecsv,all"
+"-o" = "string"
+
 [profiles]
 fast = ["-u", "{url}/FUZZ", "-w", "{wordlist:common_dirs}", "-mc", "200,301,302,403"]
 standard = ["-u", "{url}", "-H", "Host: FUZZ.{domain}", "-w", "{wordlist:subdomains_500}"]

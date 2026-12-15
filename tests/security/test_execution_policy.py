@@ -242,3 +242,53 @@ async def test_concurrent_principals_do_not_share_grants():
             "tenant-b",
         ]
         assert (await client.get("/")).status_code == 401
+
+
+async def test_gateway_create_session_applies_execution_settings():
+    from ether.config import EtherSettings, ExecutionSettings
+    from ether.core.executor import Executor
+    from ether.registry.registry import ToolRegistry
+
+    settings = EtherSettings(
+        execution=ExecutionSettings(
+            privilege_drop_caps=True,
+            privilege_use_netns=True,
+            privilege_netns_allowed_cidrs=["192.0.2.0/24"],
+            privilege_uds_path="/run/ether-worker.sock",
+            tarpit_window_sec=42.0,
+            tarpit_min_bps=99.0,
+            stream_chunk_bytes=8192,
+            loop_yield_sec=0.05,
+        )
+    )
+    store = GraphStore(":memory:")
+    await store.initialize()
+    session = None
+    custom_session = None
+    try:
+        registry = ToolRegistry(tools_dir=None, settings=settings)
+        gateway = ActionGateway(registry=registry, store=store, settings=settings)
+
+        session = gateway.create_session()
+        assert isinstance(session.runner, Executor)
+        assert session.runner.store is store
+        assert session.runner._settings is settings
+        assert session.runner._privilege_drop_caps is True
+        assert session.runner._privilege_use_netns is True
+        assert session.runner._netns_cidrs == ("192.0.2.0/24",)
+        assert session.runner._privilege_uds_path == "/run/ether-worker.sock"
+        assert session.runner._tarpit_window_sec == 42.0
+        assert session.runner._tarpit_min_bps == 99.0
+        assert session.runner._stream_chunk_bytes == 8192
+        assert session.runner._loop_yield_sec == 0.05
+
+        custom_runner = MagicMock()
+        custom_runner.shutdown = AsyncMock()
+        custom_session = gateway.create_session(command_runner=custom_runner)
+        assert custom_session.runner is custom_runner
+    finally:
+        if session is not None:
+            await session.shutdown()
+        if custom_session is not None:
+            await custom_session.shutdown()
+        await store.close()

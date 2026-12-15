@@ -279,3 +279,132 @@ async def test_mcp_invalid_input_and_storage_failures_are_safe(monkeypatch):
         assert "private synthetic" not in failed.content[0].text
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_no_bare_exceptions_and_pipeline_post_dispatch_contracts(monkeypatch):
+    """Verify no bare exceptions escape over MCP and pipeline/post-dispatch errors obey contract."""
+    import sqlite3
+    from uuid import UUID
+
+    from ether.core.session import ExecutionCompleted, ExecutionOutcomeReport
+    from ether.gateway.gate import ActionValidationError
+    from ether.schemas.power import JobStatusEnum
+    from ether.services.execution import SupervisedExecutionService
+
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        _, sid = await store.get_or_create_default_session()
+        registry = ToolRegistry()
+        registry.load_tools()
+        whois_tool = registry.get_tool("whois")
+        if whois_tool and whois_tool.get("adapter"):
+            whois_tool["adapter"].validate_install = lambda: True
+
+        runner = FakeInMemoryRunner()
+        gateway = ActionGateway(registry=registry, store=store, policy=GatePolicy.SAFE)
+        exec_sess = ExecutionSession(
+            store=store, registry=registry, gateway=gateway, command_runner=runner
+        )
+        server = create_mcp_server(
+            store=store,
+            default_session_id=sid,
+            gateway=gateway,
+            registry=registry,
+            execution_session=exec_sess,
+        )
+
+        # 1. Pipeline InvalidPipeline over MCP returns full contract without leaking internals
+        pipe_bad = await server.call_tool("execute_pipeline", {"expression": "not_a_real_tool"})
+        assert pipe_bad.is_error is False
+        pipe_payload = json.loads(pipe_bad.content[0].text)
+        assert pipe_payload["is_error"] is True
+        assert pipe_payload["code"] == "INVALID_ARGUMENT"
+        assert pipe_payload["error"] == "InvalidPipeline"
+        assert pipe_payload["phase"] == "input"
+        assert pipe_payload["next_step"]
+        assert pipe_payload["remediation"]
+        assert UUID(pipe_payload["correlation_id"])
+
+        # 2. Unexpected ActionValidationError / sqlite3.Error / RuntimeError never escape MCP
+        for exc_factory, expected_code, expected_phase in (
+            (
+                lambda *a, **kw: ActionValidationError("secret policy detail 10.99.99.1"),
+                "SCOPE_BLOCKED",
+                "authorization",
+            ),
+            (
+                lambda *a, **kw: sqlite3.OperationalError("secret /var/private/ether.db"),
+                "PERSISTENCE_FAILED",
+                "persistence",
+            ),
+            (
+                lambda *a, **kw: RuntimeError("secret token sk-live-999"),
+                "INTERNAL_ERROR",
+                "execution",
+            ),
+        ):
+
+            async def _boom(*args, _f=exc_factory, **kwargs):
+                raise _f()
+
+            monkeypatch.setattr(SupervisedExecutionService, "execute_tool", _boom)
+            res = await server.call_tool(
+                "execute_tool", {"tool_name": "whois", "target": "192.0.2.1"}
+            )
+            assert res.is_error is True
+            err_payload = json.loads(res.content[0].text)
+            assert err_payload["is_error"] is True
+            assert err_payload["code"] == expected_code
+            assert err_payload["error_category"] == expected_code
+            assert err_payload["phase"] == expected_phase
+            assert err_payload["next_step"]
+            assert UUID(err_payload["correlation_id"])
+            assert "secret" not in res.content[0].text
+
+        monkeypatch.undo()
+
+        # 3. Post-dispatch phase failure (interpretation/persistence) returns full contract
+        async def _fake_dispatch(action):
+            return action.action_id
+
+        async def _fake_subscribe(action_id):
+            yield ExecutionCompleted(
+                action_id=action_id,
+                exit_code=0,
+                findings_count=1,
+            )
+
+        monkeypatch.setattr(exec_sess, "dispatch", _fake_dispatch)
+        monkeypatch.setattr(exec_sess, "subscribe", _fake_subscribe)
+        monkeypatch.setattr(
+            exec_sess,
+            "get_outcome_report",
+            lambda action_id: ExecutionOutcomeReport(
+                action_id=action_id,
+                terminal_status=JobStatusEnum.DONE,
+                process_outcome="completed",
+                capture_outcome="completed",
+                interpretation_outcome="partial",
+                persistence_outcome="skipped",
+                findings_persisted=1,
+            ),
+        )
+        post_res = await server.call_tool(
+            "execute_tool", {"tool_name": "whois", "target": "192.0.2.2"}
+        )
+        assert post_res.is_error is False
+        post_payload = json.loads(post_res.content[0].text)
+        assert post_payload["is_error"] is True
+        assert post_payload["code"] == "INTERPRETATION_FAILED"
+        assert post_payload["error_category"] == "INTERPRETATION_FAILED"
+        assert post_payload["phase"] == "interpretation"
+        assert post_payload["next_step"]
+        assert UUID(post_payload["correlation_id"])
+        assert post_payload["findings_count"] == 1
+        assert post_payload["phase_outcomes"]["interpretation"] == "partial"
+
+        await exec_sess.shutdown()
+    finally:
+        await store.close()

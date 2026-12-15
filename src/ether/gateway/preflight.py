@@ -512,7 +512,7 @@ class PreflightVerifier:
 
             try:
                 FlagFirewall(registry=self.registry).validate_arguments(
-                    tool_name, flags, self.policy
+                    tool_name, flags, self.policy, target=target or None
                 )
             except FlagFirewallError as fw_err:
                 err_msg = str(fw_err)

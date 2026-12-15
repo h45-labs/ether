@@ -53,6 +53,7 @@ from ether.cli.context import (
     EXIT_RUNTIME_ERROR,
     EXIT_SUCCESS,
     EXIT_USAGE_ERROR,
+    CallerIdentityError,
     CliContext,
     SessionArgumentError,
 )
@@ -140,6 +141,42 @@ def _build_common_options_parser(*, exit_on_error: bool = True) -> argparse.Argu
         default=argparse.SUPPRESS,
         help="Path to Ether config.toml (default: ~/.ether/config.toml)",
     )
+    common_options.add_argument(
+        "--automated",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Mark CLI invocation as automated (disables direct human privileges)",
+    )
+    common_options.add_argument(
+        "--principal-type",
+        choices=["human", "agent", "integration", "internal_job"],
+        default=argparse.SUPPRESS,
+        help="Explicit local CLI principal type",
+    )
+    common_options.add_argument(
+        "--principal-id",
+        metavar="ID",
+        default=argparse.SUPPRESS,
+        help="Explicit local CLI principal identifier (default: uid:<euid>)",
+    )
+    common_options.add_argument(
+        "--delegated-by",
+        metavar="ID",
+        default=argparse.SUPPRESS,
+        help="Delegator principal ID when acting on behalf of another actor",
+    )
+    common_options.add_argument(
+        "--delegator-type",
+        choices=["human", "agent", "integration", "internal_job"],
+        default=argparse.SUPPRESS,
+        help="Delegator principal type (default: agent)",
+    )
+    common_options.add_argument(
+        "--trust-source",
+        metavar="SOURCE",
+        default=argparse.SUPPRESS,
+        help="Explicit local trust source (only 'local_os_user' is accepted for CLI)",
+    )
     return common_options
 
 
@@ -219,6 +256,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Override execution timeout in seconds (default: settings.execution.default_timeout_sec)",
+    )
+    run_parser.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=None,
+        dest="wait_timeout",
+        help="Wait deadline in seconds before returning partial diff",
     )
     run_parser.add_argument(
         *_SESSION_OPTIONS, dest="session_id", help="Session ID to record findings into"
@@ -1204,7 +1248,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.subcommand == "tool" and args.tool_action == "preview":
         return handle_tool_preview(args)
 
-    context = CliContext.from_args(args)
+    try:
+        context = CliContext.from_args(args)
+    except CallerIdentityError as exc:
+        emit_error_response(
+            code="SCOPE_BLOCKED",
+            error="CallerIdentityError",
+            phase="authorization",
+            message=str(exc),
+            next_step="Use a valid local_os_user CLI identity without conflicting automated/human claims.",
+            exit_code=EXIT_RUNTIME_ERROR,
+            is_json=is_json_early,
+            is_quiet=is_quiet_early,
+        )
+        return EXIT_RUNTIME_ERROR
 
     try:
         if args.subcommand == "doctor":
