@@ -109,7 +109,20 @@ def main() -> None:
             timeout=20,
             check=False,
         )
-        assert broken.returncode != 0 and "bundle_lock.json" in broken.stderr, broken
+        assert broken.returncode != 0 and "Operation failed." in broken.stderr, broken
+
+        broken_verbose = subprocess.run(
+            [cli, "--verbose", "mcp"],
+            input="",
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+            check=False,
+        )
+        assert broken_verbose.returncode != 0 and "bundle_lock.json" in broken_verbose.stderr, (
+            broken_verbose
+        )
     finally:
         missing.rename(lock)
 
