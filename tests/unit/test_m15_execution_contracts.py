@@ -584,3 +584,256 @@ async def test_sdk_and_service_error_contracts_pre_and_post_dispatch(monkeypatch
         assert pipe_auth["code"] == "SCOPE_BLOCKED"
         assert pipe_auth["phase"] == "authorization"
         assert UUID(pipe_auth["correlation_id"])
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_cli_caller_identity_resolution_and_escalation_denial(tmp_path, monkeypatch, capsys):
+    """Verify CLI caller resolution supports local/delegated/automated paths and never infers human privileges improperly."""
+    from argparse import Namespace
+
+    from ether.cli.commands.pipeline import handle_pipeline_run
+    from ether.cli.commands.run import handle_run
+    from ether.cli.context import (
+        EXIT_RUNTIME_ERROR,
+        CallerIdentityError,
+        CliContext,
+        resolve_cli_caller,
+    )
+    from ether.cli.router import build_parser, main
+
+    for env_key in (
+        "CI",
+        "GITHUB_ACTIONS",
+        "ETHER_AUTOMATED",
+        "ETHER_PRINCIPAL_TYPE",
+        "ETHER_PRINCIPAL_ID",
+        "ETHER_DELEGATED_BY",
+        "ETHER_DELEGATOR_TYPE",
+        "ETHER_TRUST_SOURCE",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # 1. Direct local OS user CLI (no hosted login, explicit LOCAL_OS_USER)
+    parser = build_parser()
+    direct_args = parser.parse_args(["run", "nmap", "192.0.2.1"])
+    direct_ctx = CliContext.from_args(direct_args)
+    assert direct_ctx.caller.interface == InterfaceType.CLI
+    assert direct_ctx.caller.trust_source == TrustSource.LOCAL_OS_USER
+    assert direct_ctx.caller.principal_type == PrincipalType.HUMAN
+    assert direct_ctx.caller.is_verified is True
+    assert direct_ctx.caller.is_human_direct is True
+
+    # 2. Automated CLI via --automated and via CI env never infers human_direct
+    auto_args = parser.parse_args(["--automated", "run", "nmap", "192.0.2.1"])
+    auto_caller = resolve_cli_caller(auto_args)
+    assert auto_caller.is_verified is True
+    assert auto_caller.trust_source == TrustSource.LOCAL_OS_USER
+    assert auto_caller.principal_type == PrincipalType.AGENT
+    assert auto_caller.is_human_direct is False
+
+    monkeypatch.setenv("CI", "true")
+    ci_caller = resolve_cli_caller()
+    assert ci_caller.is_verified is True
+    assert ci_caller.trust_source == TrustSource.LOCAL_OS_USER
+    assert ci_caller.principal_type == PrincipalType.INTERNAL_JOB
+    assert ci_caller.is_human_direct is False
+    monkeypatch.delenv("CI")
+
+    # 3. Delegated CLI carries DelegationContext and drops direct human privileges
+    del_args = parser.parse_args(
+        [
+            "--delegated-by",
+            "orchestrator-1",
+            "--delegator-type",
+            "agent",
+            "run",
+            "nmap",
+            "192.0.2.1",
+        ]
+    )
+    del_caller = resolve_cli_caller(del_args)
+    assert del_caller.is_verified is True
+    assert del_caller.trust_source == TrustSource.LOCAL_OS_USER
+    assert del_caller.delegation is not None
+    assert del_caller.delegation.delegator_id == "orchestrator-1"
+    assert del_caller.delegation.delegator_type == PrincipalType.AGENT
+    assert del_caller.is_human_direct is False
+
+    # 4. Automated + human claim and forged trust_source are rejected at CLI boundary
+    with pytest.raises(CallerIdentityError, match="cannot claim a direct human"):
+        resolve_cli_caller(
+            parser.parse_args(
+                ["--automated", "--principal-type", "human", "run", "nmap", "192.0.2.1"]
+            )
+        )
+    with pytest.raises(CallerIdentityError, match="Untrusted or unsupported"):
+        resolve_cli_caller(
+            parser.parse_args(["--trust-source", "hmac_bearer", "run", "nmap", "192.0.2.1"])
+        )
+
+    # End-to-end CLI invocation with forged trust source returns SCOPE_BLOCKED
+    code_forged = main(
+        [
+            "--data-dir",
+            str(tmp_path / "cli_forged"),
+            "--db",
+            str(tmp_path / "cli_forged.db"),
+            "--trust-source",
+            "unverified",
+            "-j",
+            "-q",
+            "run",
+            "nmap",
+            "192.0.2.1",
+        ]
+    )
+    assert code_forged == EXIT_RUNTIME_ERROR
+    forged_out = capsys.readouterr().out
+    assert '"SCOPE_BLOCKED"' in forged_out
+
+    # Automated/delegated CLI cannot escalate to --policy unrestricted
+    for flag_set in (["--automated"], ["--delegated-by", "agent-1"]):
+        code_unres = main(
+            [
+                "--data-dir",
+                str(tmp_path / "cli_unres"),
+                "--db",
+                str(tmp_path / "cli_unres.db"),
+                "--policy",
+                "unrestricted",
+                *flag_set,
+                "-j",
+                "-q",
+                "run",
+                "nmap",
+                "192.0.2.1",
+            ]
+        )
+        assert code_unres == EXIT_RUNTIME_ERROR
+        err_out = capsys.readouterr().out
+        assert '"SCOPE_BLOCKED"' in err_out
+
+    # Missing/unverified caller on CliContext is rejected in handle_run and handle_pipeline_run
+    bad_ctx = CliContext(
+        data_dir=str(tmp_path / "cli_bad"),
+        db_path=str(tmp_path / "cli_bad.db"),
+        tools_dir=None,
+        is_json=True,
+        verbose=False,
+        policy=GatePolicy.SAFE,
+        is_quiet=True,
+        caller=CallerIdentity.unverified("spoofed", interface=InterfaceType.CLI),
+    )
+    assert (
+        await handle_run(Namespace(tool="nmap", target="192.0.2.1"), bad_ctx) == EXIT_RUNTIME_ERROR
+    )
+    assert '"SCOPE_BLOCKED"' in capsys.readouterr().out
+    assert (
+        await handle_pipeline_run(Namespace(expression="nmap(target=192.0.2.1)"), bad_ctx)
+        == EXIT_RUNTIME_ERROR
+    )
+    assert '"SCOPE_BLOCKED"' in capsys.readouterr().out
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_sdk_mcp_and_pipeline_identity_matrix(tmp_path):
+    """Exercise missing, forged, and valid identities across SDK, MCP, and pipeline requests."""
+    import json
+
+    from ether.mcp.security import _CURRENT_AUTH_CONTEXT, AuthContext
+    from ether.sdk import Ether
+
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("MatrixWS")
+        sess_id = await store.create_session(ws_id, "MatrixSess")
+        reg = _make_mock_registry()
+
+        # 1. Pipeline service: missing, forged, and delegated/automated vs human_direct
+        safe_gw = ActionGateway(reg, store=store, policy=GatePolicy.SAFE)
+        unres_gw = ActionGateway(reg, store=store, policy=GatePolicy.UNRESTRICTED)
+        safe_svc = SupervisedExecutionService(
+            safe_gw, store, execution_session=RecordingFakeExecutionSession()
+        )
+        unres_svc = SupervisedExecutionService(
+            unres_gw, store, execution_session=RecordingFakeExecutionSession()
+        )
+
+        missing_pipe = await safe_svc.execute_pipeline("nmap(target=192.0.2.1)", session_id=sess_id)
+        assert missing_pipe["is_error"] is True
+        assert missing_pipe["error_category"] == "SCOPE_BLOCKED"
+
+        forged_sdk = CallerIdentity(
+            principal_id="forged-sdk",
+            principal_type=PrincipalType.INTEGRATION,
+            interface=InterfaceType.SDK,
+            trust_source=TrustSource.LOCAL_OS_USER,
+            authenticated=True,
+        )
+        assert forged_sdk.is_verified is False
+        forged_pipe = await safe_svc.execute_pipeline(
+            "nmap(target=192.0.2.1)", session_id=sess_id, caller=forged_sdk
+        )
+        assert forged_pipe["is_error"] is True
+        assert forged_pipe["error_category"] == "SCOPE_BLOCKED"
+
+        # Automated CLI caller cannot run UNRESTRICTED pipeline
+        auto_cli = CallerIdentity.local_cli("ci-runner", principal_type=PrincipalType.INTERNAL_JOB)
+        unres_auto = await unres_svc.execute_pipeline(
+            "nmap(target=192.0.2.1)", session_id=sess_id, caller=auto_cli
+        )
+        assert unres_auto["is_error"] is True
+        assert unres_auto["error_category"] == "SCOPE_BLOCKED"
+
+        # 2. SDK: forged caller rejected on both run() and pipeline()
+        async with Ether.open(
+            db_path=str(tmp_path / "sdk_matrix.db"),
+            data_dir=str(tmp_path / "sdk_matrix"),
+            policy=GatePolicy.SAFE,
+        ) as sdk:
+            run_forged = await sdk.run("nmap", "192.0.2.1", caller=forged_sdk)
+            assert run_forged["is_error"] is True
+            assert run_forged["error_category"] == "SCOPE_BLOCKED"
+
+            pipe_forged = await sdk.pipeline("nmap(target=192.0.2.1)", caller=forged_sdk)
+            assert pipe_forged["is_error"] is True
+            assert pipe_forged["error_category"] == "SCOPE_BLOCKED"
+
+        # 3. MCP: unauthenticated remote and forged AuthContext rejected on execute_tool & execute_pipeline
+        mw = SecurityMiddleware("matrix-secret")
+        server = create_mcp_server(
+            store, registry=reg, security_middleware=mw, default_session_id=sess_id
+        )
+        server._remote_transport_active = True
+
+        unauth_pipe = await server.call_tool(
+            "execute_pipeline", {"expression": "nmap(target=192.0.2.1)", "session_id": sess_id}
+        )
+        unauth_pipe_payload = json.loads(unauth_pipe.content[0].text)
+        assert unauth_pipe_payload["is_error"] is True
+        assert unauth_pipe_payload["error_category"] == "SCOPE_BLOCKED"
+
+        forged_ctx = AuthContext(
+            subject="spoofed-http",
+            scopes=frozenset({"*"}),
+            transport="http",
+            auth_method="bogus_method",
+        )
+        tok = _CURRENT_AUTH_CONTEXT.set(forged_ctx)
+        try:
+            forged_mcp_tool = await server.call_tool(
+                "execute_tool", {"tool_name": "nmap", "target": "192.0.2.1", "session_id": sess_id}
+            )
+            assert json.loads(forged_mcp_tool.content[0].text)["error_category"] == "SCOPE_BLOCKED"
+
+            forged_mcp_pipe = await server.call_tool(
+                "execute_pipeline", {"expression": "nmap(target=192.0.2.1)", "session_id": sess_id}
+            )
+            assert json.loads(forged_mcp_pipe.content[0].text)["error_category"] == "SCOPE_BLOCKED"
+        finally:
+            _CURRENT_AUTH_CONTEXT.reset(tok)
+    finally:
+        await store.close()

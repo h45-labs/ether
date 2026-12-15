@@ -144,6 +144,7 @@ async def test_cli_pipeline_run(tmp_path, monkeypatch, capsys):
         is_json=True,
         verbose=False,
         policy=GatePolicy.UNRESTRICTED,
+        caller=CallerIdentity.local_cli("fixture"),
     )
 
     # Monkeypatch ToolRegistry to include mock tools

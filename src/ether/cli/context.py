@@ -10,16 +10,124 @@ from ether.config import EtherSettings
 from ether.gateway.gate import GatePolicy
 from ether.graph.store import GraphStore
 from ether.registry.registry import ToolRegistry
-from ether.schemas.power import CallerIdentity
+from ether.schemas.power import (
+    CallerIdentity,
+    DelegationContext,
+    PrincipalType,
+    TrustSource,
+)
 
 EXIT_SUCCESS = 0
 EXIT_RUNTIME_ERROR = 1
 EXIT_USAGE_ERROR = 2
 EXIT_MISSING_DEP = 127
 
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
 
 class SessionArgumentError(ValueError):
     """Conflicting explicit session arguments."""
+
+
+class CallerIdentityError(ValueError):
+    """Invalid, conflicting, or untrusted CLI caller identity configuration."""
+
+
+def _is_truthy_env(value: Optional[str]) -> bool:
+    return bool(value and value.strip().lower() in _TRUTHY_ENV_VALUES)
+
+
+def _parse_principal_type(raw_value: str, *, flag_name: str) -> PrincipalType:
+    normalized = raw_value.strip().lower()
+    try:
+        return PrincipalType(normalized)
+    except ValueError as exc:
+        raise CallerIdentityError(
+            f"Unsupported {flag_name} '{raw_value}'. Expected one of: human, agent, integration, internal_job."
+        ) from exc
+
+
+def resolve_cli_caller(args: Any = None) -> CallerIdentity:
+    """Resolve CLI caller identity using explicit local OS trust without improperly inferring human privileges."""
+    raw_trust = getattr(args, "trust_source", None) if args is not None else None
+    if raw_trust is None:
+        raw_trust = os.environ.get("ETHER_TRUST_SOURCE")
+    if raw_trust is not None:
+        if raw_trust.strip().lower() != TrustSource.LOCAL_OS_USER.value:
+            raise CallerIdentityError(
+                f"Untrusted or unsupported CLI trust source '{raw_trust}'. "
+                f"Local CLI requires '{TrustSource.LOCAL_OS_USER.value}'."
+            )
+
+    arg_automated = bool(getattr(args, "automated", False)) if args is not None else False
+    env_automated = _is_truthy_env(os.environ.get("ETHER_AUTOMATED"))
+    env_ci = _is_truthy_env(os.environ.get("CI")) or _is_truthy_env(
+        os.environ.get("GITHUB_ACTIONS")
+    )
+    is_automated = arg_automated or env_automated or env_ci
+
+    delegated_by = getattr(args, "delegated_by", None) if args is not None else None
+    if delegated_by is None:
+        delegated_by = os.environ.get("ETHER_DELEGATED_BY")
+
+    delegator_type_raw = getattr(args, "delegator_type", None) if args is not None else None
+    if delegator_type_raw is None:
+        delegator_type_raw = os.environ.get("ETHER_DELEGATOR_TYPE")
+
+    if delegator_type_raw is not None and delegated_by is None:
+        raise CallerIdentityError(
+            "--delegator-type requires --delegated-by (or ETHER_DELEGATED_BY)."
+        )
+
+    delegation: Optional[DelegationContext] = None
+    if delegated_by is not None:
+        delegator_id = delegated_by.strip()
+        if not delegator_id:
+            raise CallerIdentityError("Delegator ID cannot be empty.")
+        delegator_type = (
+            _parse_principal_type(delegator_type_raw, flag_name="delegator type")
+            if delegator_type_raw is not None
+            else PrincipalType.AGENT
+        )
+        delegation = DelegationContext(
+            delegator_id=delegator_id,
+            delegator_type=delegator_type,
+        )
+
+    ptype_raw = getattr(args, "principal_type", None) if args is not None else None
+    if ptype_raw is None:
+        ptype_raw = os.environ.get("ETHER_PRINCIPAL_TYPE")
+
+    if ptype_raw is not None:
+        principal_type = _parse_principal_type(ptype_raw, flag_name="principal type")
+        if is_automated and principal_type == PrincipalType.HUMAN:
+            raise CallerIdentityError(
+                "Automated or CI CLI execution cannot claim a direct human principal."
+            )
+    elif is_automated:
+        principal_type = (
+            PrincipalType.INTERNAL_JOB
+            if (env_ci or env_automated) and not arg_automated
+            else PrincipalType.AGENT
+        )
+    else:
+        principal_type = PrincipalType.HUMAN
+
+    pid_raw = getattr(args, "principal_id", None) if args is not None else None
+    if pid_raw is None:
+        pid_raw = os.environ.get("ETHER_PRINCIPAL_ID")
+    principal_id: Optional[str] = None
+    if pid_raw is not None:
+        principal_id = pid_raw.strip()
+        if not principal_id:
+            raise CallerIdentityError("Principal ID cannot be empty.")
+
+    return CallerIdentity.local_cli(
+        principal_id=principal_id,
+        principal_type=principal_type,
+        trust_source=TrustSource.LOCAL_OS_USER,
+        delegation=delegation,
+    )
 
 
 @dataclass(frozen=True)
@@ -34,7 +142,7 @@ class CliContext:
     policy: GatePolicy
     is_quiet: bool = False
     settings: EtherSettings = field(default_factory=EtherSettings)
-    caller: CallerIdentity = field(default_factory=CallerIdentity.local_cli)
+    caller: CallerIdentity = field(default_factory=resolve_cli_caller)
 
     @classmethod
     def from_args(cls, args) -> "CliContext":
@@ -86,7 +194,7 @@ class CliContext:
             verbose=verbose,
             policy=policy,
             settings=settings,
-            caller=CallerIdentity.local_cli(),
+            caller=resolve_cli_caller(args),
         )
 
     @asynccontextmanager
