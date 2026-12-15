@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   graph-scale:
-    name: Graph Scale (1k/10k/100k, Advisory)
+    name: Graph Scale (1k/10k/100k, Enforced CI Gate)
     runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 20
     steps:
@@ -51,9 +51,9 @@ jobs:
         run: uv run pytest -q tests/benchmarks/test_graph_scale.py --no-cov
 
       - name: Verify Threshold Negative Controls
-        run: PYTHONPATH=src uv run python scripts/bench_graph_scale.py --negative-control
+        run: PYTHONPATH=src uv run python scripts/bench_graph_scale.py --negative-control --gate ci
 
-      - name: Run Advisory 1k/10k/100k Paired Scale Benchmark
+      - name: Run Enforced 1k/10k/100k Paired Scale Benchmark
         run: |
           PYTHONPATH=src uv run python scripts/bench_graph_scale.py \
             --sizes 1000,10000,100000 \
@@ -64,6 +64,8 @@ jobs:
             --profile paired \
             --storage tempfile \
             --snapshot-timeout 30 \
+            --enforce \
+            --gate ci \
             --json \
             --output "${{ runner.temp }}/graph-scale-report.json"
 

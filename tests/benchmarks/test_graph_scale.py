@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import sys
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -70,9 +73,188 @@ async def test_paired_baseline_and_constrained_profiles_preserve_exact_reads() -
 
 @pytest.mark.benchmark
 def test_negative_controls_catch_all_synthetic_regressions() -> None:
-    nc = bench.run_negative_controls()
-    assert nc["all_caught"] is True
-    assert len(nc["cases"]) == 7
+    for gate in ("target", "ci"):
+        nc = bench.run_negative_controls(gate=gate)
+        assert nc["gate"] == gate
+        assert nc["all_caught"] is True
+        assert len(nc["cases"]) == 8
+
+
+def _synthetic_entry(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "nodes": 100000,
+        "profile": "baseline",
+        "exploratory": False,
+        "equivalence": {
+            "loaded_nodes_match": True,
+            "queried_nodes_match": True,
+            "diff_matches": True,
+            "session_isolated": True,
+            "integrity_ok": True,
+            "replay_non_empty": True,
+        },
+        "ingest_per_sec": {"p50": 3500.0},
+        "query_ms": {"p95": 25.0},
+        "diff_ms": {"p95": 40.0},
+        "snapshot_ms": {"p95": 200.0},
+        "memory_mb": {"rss_ingest_delta": {"max": 12.0}},
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.benchmark
+def test_calibrated_ci_gate_vs_strict_target_gate() -> None:
+    passing = _synthetic_entry()
+    assert bench.evaluate_thresholds([passing], enforce=True, gate="target")["all_passed"] is True
+    assert bench.evaluate_thresholds([passing], enforce=True, gate="ci")["all_passed"] is True
+
+    # Within shared CI runner variance (.agents/knowledge/invariants.md), but outside strict M2 targets
+    ci_jitter = _synthetic_entry(
+        ingest_per_sec={"p50": 1500.0},
+        query_ms={"p95": 150.0},
+        diff_ms={"p95": 350.0},
+        snapshot_ms={"p95": 1200.0},
+        memory_mb={"rss_ingest_delta": {"max": 35.0}},
+    )
+    strict_eval = bench.evaluate_thresholds([ci_jitter], enforce=True, gate="target")
+    ci_eval = bench.evaluate_thresholds([ci_jitter], enforce=True, gate="ci")
+    assert strict_eval["all_passed"] is False
+    assert strict_eval["failed_count"] == 4
+    assert ci_eval["all_passed"] is True
+    assert ci_eval["failed_count"] == 0
+
+
+@pytest.mark.benchmark
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("breach_overrides", "expected_metric"),
+    [
+        ({"ingest_per_sec": {"p50": 1199.0}}, "ingest_per_sec_p50"),
+        ({"memory_mb": {"rss_ingest_delta": {"max": 50.0}}}, "rss_delta_100k_mb"),
+        ({"query_ms": {"p95": 250.0}}, "query_p95_ms"),
+        ({"diff_ms": {"p95": 500.0}}, "diff_p95_ms"),
+        ({"snapshot_ms": {"p95": 1500.0}}, "snapshot_p95_ms"),
+        ({"snapshot_ms": None}, "snapshot_p95_ms"),
+    ],
+)
+async def test_cli_enforce_exits_nonzero_on_threshold_breach_and_zero_on_pass(
+    tmp_path: Path,
+    breach_overrides: dict[str, object],
+    expected_metric: str,
+) -> None:
+    report_pass = tmp_path / "pass.json"
+    report_fail = tmp_path / "fail.json"
+    report_advisory = tmp_path / "advisory.json"
+
+    passing_entry = _synthetic_entry()
+    failing_entry = _synthetic_entry(**breach_overrides)
+
+    with (
+        mock.patch.object(bench, "measure_workload", return_value=passing_entry),
+        mock.patch.object(
+            sys,
+            "argv",
+            [
+                "bench_graph_scale.py",
+                "--sizes",
+                "100000",
+                "--enforce",
+                "--gate",
+                "ci",
+                "--json",
+                "--output",
+                str(report_pass),
+            ],
+        ),
+    ):
+        assert await bench.main() == 0
+
+    pass_payload = json.loads(report_pass.read_text(encoding="utf-8"))
+    assert pass_payload["evaluation"]["mode"] == "enforced"
+    assert pass_payload["evaluation"]["gate"] == "ci"
+    assert pass_payload["evaluation"]["all_passed"] is True
+
+    with (
+        mock.patch.object(bench, "measure_workload", return_value=failing_entry),
+        mock.patch.object(
+            sys,
+            "argv",
+            [
+                "bench_graph_scale.py",
+                "--sizes",
+                "100000",
+                "--enforce",
+                "--gate",
+                "ci",
+                "--json",
+                "--output",
+                str(report_fail),
+            ],
+        ),
+    ):
+        assert await bench.main() == 1
+
+    fail_payload = json.loads(report_fail.read_text(encoding="utf-8"))
+    assert fail_payload["evaluation"]["all_passed"] is False
+    failed_metrics = [c["metric"] for c in fail_payload["evaluation"]["checks"] if not c["passed"]]
+    assert expected_metric in failed_metrics
+
+    # Advisory mode still reports the failure in JSON but exits 0 for timing/RSS breaches
+    with (
+        mock.patch.object(bench, "measure_workload", return_value=failing_entry),
+        mock.patch.object(
+            sys,
+            "argv",
+            [
+                "bench_graph_scale.py",
+                "--sizes",
+                "100000",
+                "--gate",
+                "ci",
+                "--json",
+                "--output",
+                str(report_advisory),
+            ],
+        ),
+    ):
+        assert await bench.main() == 0
+
+
+@pytest.mark.benchmark
+@pytest.mark.asyncio
+async def test_cli_negative_control_exit_codes(tmp_path: Path) -> None:
+    nc_out = tmp_path / "nc.json"
+    with mock.patch.object(
+        sys,
+        "argv",
+        [
+            "bench_graph_scale.py",
+            "--negative-control",
+            "--gate",
+            "ci",
+            "--output",
+            str(nc_out),
+        ],
+    ):
+        assert await bench.main() == 0
+
+    nc_payload = json.loads(nc_out.read_text(encoding="utf-8"))
+    assert nc_payload["all_caught"] is True
+
+    with (
+        mock.patch.object(
+            bench,
+            "run_negative_controls",
+            return_value={"gate": "ci", "all_caught": False, "cases": []},
+        ),
+        mock.patch.object(
+            sys,
+            "argv",
+            ["bench_graph_scale.py", "--negative-control", "--gate", "ci"],
+        ),
+    ):
+        assert await bench.main() == 1
 
 
 @pytest.mark.benchmark

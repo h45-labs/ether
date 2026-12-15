@@ -5,8 +5,8 @@ Run the advisory Linux workload from the repository root with temporary storage.
 ```sh
 PYTHONPATH=src .venv/bin/python scripts/bench_graph_scale.py \
   --sizes 1000,10000,100000 --seed 42 --warmup 1 --samples 3 \
-  --budget 2000 --profile paired --storage tempfile --json
-PYTHONPATH=src .venv/bin/python scripts/bench_graph_scale.py --negative-control
+  --budget 2000 --profile paired --storage tempfile --enforce --gate ci --json
+PYTHONPATH=src .venv/bin/python scripts/bench_graph_scale.py --negative-control --gate ci
 ```
 
 Each input service creates one implicit host. The last service and host belong to the diff action. The requested size counts both kinds of node. Throughput counts input findings per second. The timed query returns the first 100 service IDs and statuses in ID order. The harness checks those IDs against a separate full load, checks the service and total counts, and checks a second session for leakage. Timeline replay measures reading events. The separate SessionReplayer tests check canonical reconstruction.
@@ -23,7 +23,19 @@ The dedicated in-memory regression uses 100,000 services on two hosts, a 2,000-t
 
 ## Thresholds
 
-The M2 targets at 100,000 nodes are 2,000 input findings per second, less than 50 MB RSS growth, and p95 latency below 100 ms for query, 250 ms for diff and 1 second for snapshot. The CI workflow uploads a JSON report. It runs negative controls for low throughput, excess RSS, slow query, snapshot timeout and session leakage. Performance remains advisory pending calibration across runners. Use `--enforce` to require all thresholds locally. One million nodes remains exploratory.
+The strict M2 targets at 100,000 nodes are 2,000 input findings per second, less than 50 MB RSS growth, and p95 latency below 100 ms for query, 250 ms for diff and 1,000 ms for snapshot.
+
+To account for shared virtualized CI runner variance (documented in `.agents/knowledge/invariants.md`), `.github/workflows/graph-scale.yml` enforces the calibrated `--gate ci` profile (`--enforce --gate ci`):
+
+| Metric | Strict M2 Target (`--gate target`) | Calibrated CI Gate (`--gate ci`) |
+| --- | ---: | ---: |
+| Ingest throughput (p50) | ≥ 2,000/s | ≥ 1,200/s |
+| 100k ingest RSS delta (max) | < 50 MB | < 50 MB |
+| Query latency (p95) | < 100 ms | < 250 ms |
+| Action diff latency (p95) | < 250 ms | < 500 ms |
+| Snapshot latency (p95) | < 1,000 ms | < 1,500 ms |
+
+The CI workflow exits non-zero when any non-exploratory threshold or correctness invariant is breached, and uploads the JSON report. It runs negative controls for low throughput, excess RSS, slow query, slow diff, wrong diff, slow snapshot, snapshot timeout and session leakage. Use `--enforce --gate target` to require strict M2 targets locally. One million nodes remains exploratory.
 
 ## Local verification on 2026-12-15
 

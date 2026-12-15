@@ -51,8 +51,9 @@ from ether.schemas.network import NetworkService  # noqa: E402
 STANDARD_SIZES = (1000, 10000, 100000)
 EXPLORATORY_SIZES = (1000000,)
 
-# Declared reference baseline (from docs/claims.md and docs/benchmarks/README.md)
-# and M2 targets (#40). Enforced gates are only active when --enforce is passed.
+# Declared reference baseline (from docs/claims.md and docs/benchmarks/README.md),
+# M2 targets (#40), and calibrated CI gates accounting for shared runner variance
+# (.agents/knowledge/invariants.md and docs/benchmarks/graph-scale.md).
 DECLARED_BASELINE: Dict[str, Any] = {
     "source": "docs/claims.md#targets-not-claims",
     "10k_rss_delta_mb": 52.0,
@@ -66,6 +67,19 @@ M2_TARGETS: Dict[str, Any] = {
     "query_p95_ms_max": 100.0,
     "diff_p95_ms_max": 250.0,
     "snapshot_p95_ms_max": 1000.0,
+}
+
+CI_TARGETS: Dict[str, Any] = {
+    "ingest_per_sec_min": 1200.0,
+    "rss_delta_100k_mb_max": 50.0,
+    "query_p95_ms_max": 250.0,
+    "diff_p95_ms_max": 500.0,
+    "snapshot_p95_ms_max": 1500.0,
+}
+
+GATE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "target": M2_TARGETS,
+    "ci": CI_TARGETS,
 }
 
 CONSTRAINED_PRAGMAS = (
@@ -482,11 +496,17 @@ async def measure_workload(
     }
 
 
-def evaluate_thresholds(entries: List[Dict[str, Any]], *, enforce: bool = False) -> Dict[str, Any]:
-    """Evaluate benchmark entries against declared M2 targets.
+def evaluate_thresholds(
+    entries: List[Dict[str, Any]], *, enforce: bool = False, gate: str = "target"
+) -> Dict[str, Any]:
+    """Evaluate benchmark entries against declared M2 targets or calibrated CI gates.
 
     Exploratory workloads (e.g. 1M nodes) are excluded from standard gate failures.
     """
+    if gate not in GATE_PROFILES:
+        raise ValueError(f"Unknown gate profile {gate!r}; expected one of {tuple(GATE_PROFILES)}")
+    targets = GATE_PROFILES[gate]
+
     checks: List[Dict[str, Any]] = []
     for entry in entries:
         if entry.get("exploratory"):
@@ -526,8 +546,8 @@ def evaluate_thresholds(entries: List[Dict[str, Any]], *, enforce: bool = False)
                 "profile": profile,
                 "metric": "ingest_per_sec_p50",
                 "observed": ingest_p50,
-                "target": f">= {M2_TARGETS['ingest_per_sec_min']}",
-                "passed": ingest_p50 >= M2_TARGETS["ingest_per_sec_min"],
+                "target": f">= {targets['ingest_per_sec_min']}",
+                "passed": ingest_p50 >= targets["ingest_per_sec_min"],
             }
         )
 
@@ -538,8 +558,8 @@ def evaluate_thresholds(entries: List[Dict[str, Any]], *, enforce: bool = False)
                 "profile": profile,
                 "metric": "query_p95_ms",
                 "observed": query_p95,
-                "target": f"< {M2_TARGETS['query_p95_ms_max']}",
-                "passed": query_p95 < M2_TARGETS["query_p95_ms_max"],
+                "target": f"< {targets['query_p95_ms_max']}",
+                "passed": query_p95 < targets["query_p95_ms_max"],
             }
         )
 
@@ -550,8 +570,8 @@ def evaluate_thresholds(entries: List[Dict[str, Any]], *, enforce: bool = False)
                 "profile": profile,
                 "metric": "diff_p95_ms",
                 "observed": diff_p95,
-                "target": f"< {M2_TARGETS['diff_p95_ms_max']}",
-                "passed": diff_p95 < M2_TARGETS["diff_p95_ms_max"],
+                "target": f"< {targets['diff_p95_ms_max']}",
+                "passed": diff_p95 < targets["diff_p95_ms_max"],
             }
         )
 
@@ -563,8 +583,8 @@ def evaluate_thresholds(entries: List[Dict[str, Any]], *, enforce: bool = False)
                 "profile": profile,
                 "metric": "snapshot_p95_ms",
                 "observed": snap_p95,
-                "target": f"< {M2_TARGETS['snapshot_p95_ms_max']}",
-                "passed": snap_p95 is not None and snap_p95 < M2_TARGETS["snapshot_p95_ms_max"],
+                "target": f"< {targets['snapshot_p95_ms_max']}",
+                "passed": snap_p95 is not None and snap_p95 < targets["snapshot_p95_ms_max"],
             }
         )
 
@@ -576,23 +596,25 @@ def evaluate_thresholds(entries: List[Dict[str, Any]], *, enforce: bool = False)
                     "profile": profile,
                     "metric": "rss_delta_100k_mb",
                     "observed": rss_delta,
-                    "target": f"< {M2_TARGETS['rss_delta_100k_mb_max']}",
-                    "passed": rss_delta < M2_TARGETS["rss_delta_100k_mb_max"],
+                    "target": f"< {targets['rss_delta_100k_mb_max']}",
+                    "passed": rss_delta < targets["rss_delta_100k_mb_max"],
                 }
             )
 
     failed = [c for c in checks if not c["passed"]]
     return {
         "mode": "enforced" if enforce else "advisory",
+        "gate": gate,
         "baseline": DECLARED_BASELINE,
-        "targets": M2_TARGETS,
+        "targets": targets,
+        "m2_targets": M2_TARGETS,
         "all_passed": len(failed) == 0,
         "failed_count": len(failed),
         "checks": checks,
     }
 
 
-def run_negative_controls() -> Dict[str, Any]:
+def run_negative_controls(gate: str = "target") -> Dict[str, Any]:
     """Verify threshold evaluation catches synthetic regressions (negative controls)."""
     base_eq: Dict[str, bool] = {
         "loaded_nodes_match": True,
@@ -621,13 +643,14 @@ def run_negative_controls() -> Dict[str, Any]:
             {**base_entry, "memory_mb": {"rss_ingest_delta": {"max": 75.0}}},
             "rss_delta_100k_mb",
         ),
-        ("slow_diff", {**base_entry, "diff_ms": {"p95": 300.0}}, "diff_p95_ms"),
+        ("slow_diff", {**base_entry, "diff_ms": {"p95": 600.0}}, "diff_p95_ms"),
         (
             "wrong_diff",
             {**base_entry, "equivalence": {**base_eq, "diff_matches": False}},
             "equivalence_and_isolation",
         ),
-        ("slow_query", {**base_entry, "query_ms": {"p95": 250.0}}, "query_p95_ms"),
+        ("slow_query", {**base_entry, "query_ms": {"p95": 300.0}}, "query_p95_ms"),
+        ("slow_snapshot", {**base_entry, "snapshot_ms": {"p95": 2000.0}}, "snapshot_p95_ms"),
         ("snapshot_timeout", {**base_entry, "snapshot_ms": None}, "snapshot_p95_ms"),
         (
             "broken_isolation",
@@ -642,7 +665,7 @@ def run_negative_controls() -> Dict[str, Any]:
     results = []
     all_caught = True
     for name, mutated, expected_metric in cases:
-        ev = evaluate_thresholds([mutated], enforce=True)
+        ev = evaluate_thresholds([mutated], enforce=True, gate=gate)
         failed_metrics = [c["metric"] for c in ev["checks"] if not c["passed"]]
         caught = (not ev["all_passed"]) and (expected_metric in failed_metrics)
         all_caught = all_caught and caught
@@ -654,7 +677,7 @@ def run_negative_controls() -> Dict[str, Any]:
                 "caught": caught,
             }
         )
-    return {"all_caught": all_caught, "cases": results}
+    return {"gate": gate, "all_caught": all_caught, "cases": results}
 
 
 async def main() -> int:
@@ -685,7 +708,13 @@ async def main() -> int:
     parser.add_argument(
         "--enforce",
         action="store_true",
-        help="Exit non-zero if any non-exploratory M2 target fails",
+        help="Exit non-zero if any non-exploratory threshold fails",
+    )
+    parser.add_argument(
+        "--gate",
+        choices=("target", "ci"),
+        default="target",
+        help="Threshold profile: 'target' (strict M2 targets) or 'ci' (calibrated for CI runner variance)",
     )
     parser.add_argument(
         "--negative-control",
@@ -697,7 +726,7 @@ async def main() -> int:
     args = parser.parse_args()
 
     if args.negative_control:
-        nc_report = run_negative_controls()
+        nc_report = run_negative_controls(gate=args.gate)
         payload = json.dumps(nc_report, indent=2)
         if args.output:
             Path(args.output).write_text(payload + "\n", encoding="utf-8")
@@ -736,7 +765,7 @@ async def main() -> int:
                 )
                 sys.stdout.flush()
 
-    evaluation = evaluate_thresholds(results, enforce=args.enforce)
+    evaluation = evaluate_thresholds(results, enforce=args.enforce, gate=args.gate)
     report = {
         "provenance": collect_provenance(
             seed=args.seed,
