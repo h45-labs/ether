@@ -51,3 +51,4 @@
 - Check the installed MCP client model when testing server metadata. Attribute names vary between major versions.
 - Regenerate the release lockfile after changing the package version. Verify against the intended checkout with frozen mode disabled so UV_PROJECT and UV_FROZEN cannot hide stale data.
 - Use deterministic local resolver fixtures in preflight tests. Public DNS adds unrelated failures.
+- Decode each output stream incrementally and flush at EOF. A multibyte character can span reads. Verify split characters and failed sinks in `tests/unit/test_engine_executor.py`.
