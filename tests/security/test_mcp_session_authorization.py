@@ -391,3 +391,177 @@ async def test_cross_session_read_and_write_denials(tmp_path: Path):
             _CURRENT_AUTH_CONTEXT.reset(token3)
     finally:
         await store.close()
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_centralized_mcp_tool_registry_coverage_and_fail_closed():
+    """Every registered MCP tool has an RBAC policy entry and unmapped tools fail closed."""
+    from ether.mcp.security import MCP_TOOL_OPERATIONS
+
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        server = create_mcp_server(store, registry=ToolRegistry())
+        registered_tools = {t.name for t in await server.list_tools()}
+        assert registered_tools == set(MCP_TOOL_OPERATIONS.keys())
+
+        @server.tool()
+        async def unmapped_test_tool() -> str:
+            return "should-never-execute"
+
+        res = await server.call_tool("unmapped_test_tool", {})
+        _assert_scope_blocked(res)
+    finally:
+        await store.close()
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_manage_session_split_scopes_and_fail_closed_invalid_action():
+    """manage_session enforces distinct read (list), query (info), and mutate (create) scopes."""
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("ScopeWS")
+        sess_a = await store.create_session(ws_id, "SessA")
+        sess_b = await store.create_session(ws_id, "SessB")
+        server = create_mcp_server(store, default_session_id=sess_a, registry=ToolRegistry())
+
+        # 1. TELEMETRY_READ: can list, cannot info/create/unknown
+        reader = AuthContext(
+            subject="reader",
+            scopes=frozenset({OperationType.TELEMETRY_READ.value}),
+            transport="http",
+        )
+        tok = _CURRENT_AUTH_CONTEXT.set(reader)
+        try:
+            ok_list = await server.call_tool("manage_session", {"action": "list"})
+            assert ok_list.is_error is False
+            _assert_scope_blocked(await server.call_tool("manage_session", {"action": "info"}))
+            _assert_scope_blocked(
+                await server.call_tool("manage_session", {"action": "create", "name": "new"})
+            )
+            _assert_scope_blocked(await server.call_tool("manage_session", {"action": "unknown"}))
+        finally:
+            _CURRENT_AUTH_CONTEXT.reset(tok)
+
+        # 2. GRAPH_QUERY: can info, cannot list/create/unknown
+        querier = AuthContext(
+            subject="querier",
+            scopes=frozenset({OperationType.GRAPH_QUERY.value}),
+            transport="http",
+        )
+        tok = _CURRENT_AUTH_CONTEXT.set(querier)
+        try:
+            ok_info = await server.call_tool("manage_session", {"action": "info"})
+            assert ok_info.is_error is False
+            _assert_scope_blocked(await server.call_tool("manage_session", {"action": "list"}))
+            _assert_scope_blocked(
+                await server.call_tool("manage_session", {"action": "create", "name": "new"})
+            )
+            _assert_scope_blocked(await server.call_tool("manage_session", {"action": "unknown"}))
+        finally:
+            _CURRENT_AUTH_CONTEXT.reset(tok)
+
+        # 3. SESSION_MUTATE: can create (when unscoped), cannot list/info; invalid action reaches handler
+        mutator = AuthContext(
+            subject="mutator",
+            scopes=frozenset({OperationType.SESSION_MUTATE.value}),
+            transport="http",
+        )
+        tok = _CURRENT_AUTH_CONTEXT.set(mutator)
+        try:
+            ok_create = await server.call_tool(
+                "manage_session", {"action": "create", "name": "created-by-mutator"}
+            )
+            assert ok_create.is_error is False
+            _assert_scope_blocked(await server.call_tool("manage_session", {"action": "list"}))
+            _assert_scope_blocked(await server.call_tool("manage_session", {"action": "info"}))
+            invalid_res = await server.call_tool("manage_session", {"action": "unknown"})
+            assert json.loads(invalid_res.content[0].text)["error"] == "InvalidAction"
+        finally:
+            _CURRENT_AUTH_CONTEXT.reset(tok)
+
+        # 4. Cross-session rejection even on manage_session(list/create) when session_id is passed
+        scoped_a = AuthContext(
+            subject="scoped-a",
+            scopes=ALL_SCOPES,
+            transport="http",
+            allowed_sessions=frozenset({sess_a}),
+        )
+        tok = _CURRENT_AUTH_CONTEXT.set(scoped_a)
+        try:
+            _assert_scope_blocked(
+                await server.call_tool("manage_session", {"action": "list", "session_id": sess_b})
+            )
+            _assert_scope_blocked(
+                await server.call_tool(
+                    "manage_session", {"action": "create", "name": "x", "session_id": sess_b}
+                )
+            )
+        finally:
+            _CURRENT_AUTH_CONTEXT.reset(tok)
+    finally:
+        await store.close()
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_token_rotation_consistency_static_admin_and_scoped():
+    """Token rotation grace windows behave consistently for scoped HMAC and static admin tokens."""
+    mw_v1 = SecurityMiddleware("secret-v1")
+    tok_v1 = mw_v1.issue_token("agent-1", [OperationType.GRAPH_QUERY])
+
+    # Constructor rotation: v2 primary, v1 in previous_secrets, static_admin_token tracks signing_secret
+    mw = SecurityMiddleware(
+        signing_secret="secret-v2",
+        previous_secrets=["secret-v1"],
+        static_admin_token="secret-v2",
+        allow_static_admin=True,
+    )
+    tok_v2 = mw.issue_token("agent-1", [OperationType.GRAPH_QUERY])
+
+    for bearer in (tok_v1, tok_v2, "secret-v1", "secret-v2"):
+        ctx = await mw.authenticate_request(
+            headers={"authorization": f"Bearer {bearer}"},
+            client_cert=None,
+            operation=OperationType.GRAPH_QUERY,
+        )
+        assert ctx.has_scope(OperationType.GRAPH_QUERY)
+
+    # Runtime rotation to v3 (keep_previous=1): v3 & v2 valid, v1 evicted for both paths
+    mw.rotate_secret("secret-v3", keep_previous=1)
+    tok_v3 = mw.issue_token("agent-1", [OperationType.GRAPH_QUERY])
+
+    for bearer in (tok_v2, tok_v3, "secret-v2", "secret-v3"):
+        ctx = await mw.authenticate_request(
+            headers={"authorization": f"Bearer {bearer}"},
+            client_cert=None,
+            operation=OperationType.GRAPH_QUERY,
+        )
+        assert ctx.has_scope(OperationType.GRAPH_QUERY)
+
+    for evicted in (tok_v1, "secret-v1"):
+        with pytest.raises(AuthError) as exc:
+            await mw.authenticate_request(
+                headers={"authorization": f"Bearer {evicted}"},
+                client_cert=None,
+                operation=OperationType.GRAPH_QUERY,
+            )
+        assert exc.value.status_code == 401
+
+    # Separate static_admin_token does not promote previous HMAC signing secrets
+    mw_sep = SecurityMiddleware(
+        signing_secret="hmac-v2",
+        previous_secrets=["hmac-v1"],
+        static_admin_token="admin-only-secret",
+        allow_static_admin=True,
+    )
+    with pytest.raises(AuthError) as exc:
+        await mw_sep.authenticate_request(
+            headers={"authorization": "Bearer hmac-v1"},
+            client_cert=None,
+            operation=OperationType.GRAPH_QUERY,
+        )
+    assert exc.value.status_code == 401

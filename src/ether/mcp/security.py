@@ -12,7 +12,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, FrozenSet, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, FrozenSet, Iterable, Mapping, Optional, Sequence, Union
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,65 @@ class OperationType(str, Enum):
 
 
 ALL_SCOPES: FrozenSet[str] = frozenset(op.value for op in OperationType)
+ToolOperationResolver = Union[OperationType, Callable[[Mapping[str, Any]], OperationType]]
+
+MANAGE_SESSION_ACTION_OPERATIONS: Mapping[str, OperationType] = {
+    "list": OperationType.TELEMETRY_READ,
+    "info": OperationType.GRAPH_QUERY,
+    "create": OperationType.SESSION_MUTATE,
+}
+
+
+def _resolve_manage_session_operation(arguments: Mapping[str, Any]) -> OperationType:
+    action = str(arguments.get("action") or "").strip().lower()
+    # Fail closed to highest session privilege for unknown or malformed actions.
+    return MANAGE_SESSION_ACTION_OPERATIONS.get(action, OperationType.SESSION_MUTATE)
+
+
+def _resolve_audit_drift_operation(arguments: Mapping[str, Any]) -> OperationType:
+    if bool(arguments.get("record_findings")):
+        return OperationType.SESSION_MUTATE
+    return OperationType.GRAPH_QUERY
+
+
+MCP_TOOL_OPERATIONS: Mapping[str, ToolOperationResolver] = {
+    "query_graph": OperationType.GRAPH_QUERY,
+    "inspect_entity": OperationType.GRAPH_QUERY,
+    "get_diff": OperationType.TELEMETRY_READ,
+    "search_findings_semantic": OperationType.GRAPH_QUERY,
+    "execute_tool": OperationType.TOOL_EXECUTE,
+    "abort_action": OperationType.TOOL_EXECUTE,
+    "search_tools": OperationType.GRAPH_QUERY,
+    "get_tool_info": OperationType.GRAPH_QUERY,
+    "get_attack_path": OperationType.GRAPH_QUERY,
+    "get_blast_radius": OperationType.GRAPH_QUERY,
+    "get_crown_jewels": OperationType.GRAPH_QUERY,
+    "manage_session": _resolve_manage_session_operation,
+    "read_action_log": OperationType.TELEMETRY_READ,
+    "get_deception_report": OperationType.GRAPH_QUERY,
+    "audit_drift": _resolve_audit_drift_operation,
+    "get_telemetry_snapshot": OperationType.TELEMETRY_READ,
+    "execute_pipeline": OperationType.TOOL_EXECUTE,
+    "verify_session_audit": OperationType.SESSION_MUTATE,
+}
+
+
+def resolve_tool_operation(
+    tool_name: str,
+    arguments: Optional[Mapping[str, Any]] = None,
+) -> OperationType:
+    """Resolve the required OperationType for an MCP tool, failing closed if unmapped."""
+    resolver = MCP_TOOL_OPERATIONS.get(tool_name)
+    if resolver is None:
+        raise AuthError(
+            f"MCP tool '{tool_name}' is not registered in the centralized RBAC policy.",
+            status_code=403,
+        )
+    if isinstance(resolver, OperationType):
+        return resolver
+    return resolver(arguments or {})
+
+
 _CURRENT_AUTH_CONTEXT: contextvars.ContextVar[Optional["AuthContext"]] = contextvars.ContextVar(
     "ether_mcp_auth_context", default=None
 )
@@ -223,6 +282,7 @@ class SecurityMiddleware:
         allow_static_admin: bool = True,
         static_admin_scopes: Optional[Iterable[OperationType | str]] = None,
         static_admin_allowed_sessions: Optional[Iterable[str]] = None,
+        previous_static_admin_tokens: Sequence[str] = (),
     ) -> None:
         self._secrets: list[bytes] = [
             s.encode("utf-8") if isinstance(s, str) else s
@@ -234,6 +294,28 @@ class SecurityMiddleware:
         self.rate_limiter = rate_limiter or LeakyBucketRateLimiter()
         self.allow_static_admin = allow_static_admin
         self.static_admin_token = static_admin_token if allow_static_admin else None
+        self._static_admin_tokens: list[str] = []
+        if allow_static_admin and static_admin_token:
+            self._static_admin_tokens.append(static_admin_token)
+            if previous_static_admin_tokens:
+                self._static_admin_tokens.extend(
+                    str(tok) for tok in previous_static_admin_tokens if tok
+                )
+            else:
+                primary_secret_str = (
+                    signing_secret.decode("utf-8", errors="ignore")
+                    if isinstance(signing_secret, bytes)
+                    else signing_secret
+                )
+                if static_admin_token == primary_secret_str:
+                    for prev in previous_secrets:
+                        prev_str = (
+                            prev.decode("utf-8", errors="ignore")
+                            if isinstance(prev, bytes)
+                            else prev
+                        )
+                        if prev_str:
+                            self._static_admin_tokens.append(prev_str)
         if static_admin_scopes is not None:
             self.static_admin_scopes: FrozenSet[str] = frozenset(
                 s.value if isinstance(s, OperationType) else str(s) for s in static_admin_scopes
@@ -245,6 +327,45 @@ class SecurityMiddleware:
             if static_admin_allowed_sessions is not None
             else None
         )
+
+    def rotate_secret(
+        self,
+        new_signing_secret: str | bytes,
+        *,
+        new_static_admin_token: Optional[str] = None,
+        keep_previous: int = 1,
+    ) -> None:
+        """Rotate signing secret and static admin token consistently with grace window."""
+        keep = max(0, keep_previous)
+        old_primary = self._secrets[0]
+        new_secret_bytes = (
+            new_signing_secret.encode("utf-8")
+            if isinstance(new_signing_secret, str)
+            else new_signing_secret
+        )
+        self._secrets = [new_secret_bytes, *(self._secrets[:keep] if keep else [])]
+
+        if not self.allow_static_admin:
+            return
+        if new_static_admin_token is not None:
+            self._static_admin_tokens = [
+                new_static_admin_token,
+                *(self._static_admin_tokens[:keep] if keep else []),
+            ]
+            self.static_admin_token = new_static_admin_token
+        elif self.static_admin_token is not None:
+            old_primary_str = old_primary.decode("utf-8", errors="ignore")
+            if self.static_admin_token == old_primary_str:
+                new_admin = (
+                    new_signing_secret
+                    if isinstance(new_signing_secret, str)
+                    else new_signing_secret.decode("utf-8")
+                )
+                self._static_admin_tokens = [
+                    new_admin,
+                    *(self._static_admin_tokens[:keep] if keep else []),
+                ]
+                self.static_admin_token = new_admin
 
     @staticmethod
     def stdio_context(
@@ -361,11 +482,12 @@ class SecurityMiddleware:
             raise AuthError("Missing or invalid Bearer token", status_code=401)
         token = auth_val[7:].strip()
 
-        if (
-            self.allow_static_admin
-            and self.static_admin_token
-            and hmac.compare_digest(token, self.static_admin_token)
-        ):
+        static_match = False
+        if self.allow_static_admin and self._static_admin_tokens:
+            static_match = any(
+                [hmac.compare_digest(token, cand) for cand in self._static_admin_tokens]
+            )
+        if static_match:
             ctx = AuthContext(
                 subject="static-admin",
                 scopes=self.static_admin_scopes,
