@@ -15,26 +15,42 @@ from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
 from ether.cli.formatters import print_error, print_json, print_table
 from ether.common.secure_memory import sanitize_text_secrets
 from ether.graph.crypto import CryptoEngine
+from ether.graph.query import (
+    MAX_QUERY_LIMIT,
+    count_nodes_by_schema_type,
+    count_session_edges,
+    query_nodes_paginated,
+    query_session_edges,
+)
 
 
 async def handle_status(args: Any, context: CliContext) -> int:
     """Display one-glance operational status for the active or specified session."""
     async with context.open_session(args) as (store, session_id):
         sess = await store.get_session(session_id) or {}
-        nodes = await store.get_all_nodes(session_id)
-        edges = await store.get_all_edges(session_id)
+        async with store.read_snapshot() as db:
+            by_type = await count_nodes_by_schema_type(db, session_id=session_id)
+            total_edges = await count_session_edges(db, session_id=session_id)
+            vuln_types = [stype for stype in by_type if stype.startswith("vuln")]
+            vuln_nodes = (
+                await query_nodes_paginated(
+                    db,
+                    session_id=session_id,
+                    where={"schema_type": vuln_types},
+                    projection=("data",),
+                    decode_data=store.decode_node_data,
+                )
+                if vuln_types
+                else []
+            )
         events = await store.timeline.query_timeline(session_id, limit=20)
 
-    by_type = Counter(n.get("schema_type", "unknown") for n in nodes)
+    total_nodes = sum(by_type.values())
     sev_counts: Counter[str] = Counter()
-    for n in nodes:
-        if n.get("schema_type", "").startswith("vuln"):
-            try:
-                data = json.loads(n.get("data_json") or "{}")
-            except Exception:
-                data = {}
-            sev = str(data.get("severity", "unknown")).lower()
-            sev_counts[sev] += 1
+    for n in vuln_nodes:
+        data = n.get("data") or {}
+        sev = str(data.get("severity", "unknown")).lower()
+        sev_counts[sev] += 1
 
     active_jobs = [e for e in events if str(e.get("status", "")).lower() in ("running", "pending")]
     summary = {
@@ -42,8 +58,8 @@ async def handle_status(args: Any, context: CliContext) -> int:
         "session_name": sess.get("name", ""),
         "status": "closed" if sess.get("closed") else "active",
         "policy": context.policy.value,
-        "total_nodes": len(nodes),
-        "total_edges": len(edges),
+        "total_nodes": total_nodes,
+        "total_edges": total_edges,
         "nodes_by_type": dict(sorted(by_type.items())),
         "vulnerabilities_by_severity": dict(sorted(sev_counts.items())),
         "active_jobs": len(active_jobs),
@@ -127,7 +143,23 @@ async def handle_report(args: Any, context: CliContext) -> int:
 
     async with context.open_session(args) as (store, session_id):
         sess = await store.get_session(session_id) or {}
-        nodes, edges = await store.get_graph(session_id)
+        async with store.read_snapshot() as db:
+            nodes = await query_nodes_paginated(
+                db,
+                session_id=session_id,
+                projection=("id", "schema_type", "status", "pik", "data", "pik_json", "data_json"),
+                decode_data=store.decode_node_data,
+            )
+            edges: List[Dict[str, Any]] = []
+            offset = 0
+            while True:
+                edge_page = await query_session_edges(
+                    db, session_id=session_id, limit=MAX_QUERY_LIMIT, offset=offset
+                )
+                edges.extend(edge_page)
+                if len(edge_page) < MAX_QUERY_LIMIT:
+                    break
+                offset += len(edge_page)
 
     masked_nodes = [_mask_credential_node(n, unmask=unmask) for n in nodes]
     session_name = sess.get("name", "")

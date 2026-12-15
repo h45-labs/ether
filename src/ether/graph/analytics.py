@@ -477,9 +477,36 @@ class GraphAnalyticsEngine:
 
     @classmethod
     async def evaluate_and_persist(cls, store: Any, session_id: str) -> List[Dict[str, Any]]:
-        """Load session graph from store, evaluate deception, and persist into node_beliefs."""
-        nodes = await store.get_all_nodes(session_id)
-        edges = await store.get_all_edges(session_id)
+        """Load projected session graph columns from store, evaluate deception, and persist into node_beliefs."""
+        async with store.read_snapshot() as db:
+            async with db.execute(
+                "SELECT id, schema_type, pik_json, data_json, observation_count FROM nodes WHERE session_id = ?",
+                (session_id,),
+            ) as cur:
+                node_rows = await cur.fetchall()
+            nodes = [
+                {
+                    "id": r[0],
+                    "schema_type": r[1],
+                    "pik_json": r[2],
+                    "data_json": r[3],
+                    "observation_count": r[4],
+                }
+                for r in node_rows
+            ]
+            async with db.execute(
+                "SELECT source_id, target_id, relation_type FROM edges WHERE session_id = ?",
+                (session_id,),
+            ) as cur:
+                edge_rows = await cur.fetchall()
+            edges = [
+                {
+                    "source_id": r[0],
+                    "target_id": r[1],
+                    "relation_type": r[2],
+                }
+                for r in edge_rows
+            ]
 
         engine = cls(nodes, edges)
         beliefs = engine.evaluate_deception()

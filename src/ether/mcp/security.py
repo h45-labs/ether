@@ -37,14 +37,85 @@ def get_current_auth_context() -> Optional["AuthContext"]:
     return _CURRENT_AUTH_CONTEXT.get()
 
 
-def require_operation(operation: OperationType) -> None:
-    """Enforce per-tool RBAC when an authenticated AuthContext is active."""
+def resolve_verified_caller(
+    *,
+    remote_transport_active: bool = False,
+) -> tuple[Optional["AuthContext"], Any]:
+    """Resolve and verify the active CallerIdentity from the MCP AuthContext."""
+    from ether.schemas.power import CallerIdentity
+
     ctx = _CURRENT_AUTH_CONTEXT.get()
-    if ctx is not None and not ctx.has_scope(operation):
+    if ctx is not None:
+        caller = ctx.to_caller_identity()
+    elif remote_transport_active:
         raise AuthError(
-            f"Token subject '{ctx.subject}' lacks required scope '{operation.value}'.",
+            "Unauthenticated remote MCP operation rejected.",
+            status_code=401,
+        )
+    else:
+        caller = CallerIdentity.local_stdio()
+
+    if not caller.is_verified:
+        raise AuthError(
+            "Caller identity could not be verified.",
+            status_code=401,
+        )
+    return ctx, caller
+
+
+def authorize_mcp_operation(
+    operation: OperationType,
+    *,
+    remote_transport_active: bool = False,
+    session_id: Optional[str] = None,
+) -> Any:
+    """Enforce centralized RBAC and session-scope checks against verified identity."""
+    ctx, caller = resolve_verified_caller(
+        remote_transport_active=remote_transport_active,
+    )
+    if ctx is not None:
+        if operation.value not in caller.scopes and "*" not in caller.scopes:
+            raise AuthError(
+                f"Token subject '{caller.principal_id}' lacks required scope '{operation.value}'.",
+                status_code=403,
+            )
+        if session_id is not None and not ctx.can_access_session(str(session_id)):
+            raise AuthError(
+                f"Caller '{caller.principal_id}' is not authorized for session '{session_id}'.",
+                status_code=403,
+            )
+    return caller
+
+
+def authorize_session_access(
+    session_id: str,
+    *,
+    remote_transport_active: bool = False,
+) -> Any:
+    """Verify caller identity is authorized to access the given session_id."""
+    ctx, caller = resolve_verified_caller(
+        remote_transport_active=remote_transport_active,
+    )
+    if ctx is not None and not ctx.can_access_session(str(session_id)):
+        raise AuthError(
+            f"Caller '{caller.principal_id}' is not authorized for session '{session_id}'.",
             status_code=403,
         )
+    return caller
+
+
+def require_operation(
+    operation: OperationType,
+    *,
+    remote_transport_active: bool = False,
+    session_id: Optional[str] = None,
+) -> Any:
+    """Enforce per-tool RBAC and optional session scope against verified identity."""
+    return authorize_mcp_operation(
+        operation,
+        remote_transport_active=remote_transport_active,
+        session_id=session_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -58,9 +129,13 @@ class AuthContext:
     mtls_fingerprint: Optional[str] = None
     auth_method: str = "hmac_bearer"
     principal_type: str = "agent"
+    allowed_sessions: Optional[FrozenSet[str]] = None
 
     def has_scope(self, operation: OperationType) -> bool:
         return operation.value in self.scopes or "*" in self.scopes
+
+    def can_access_session(self, session_id: str) -> bool:
+        return self.allowed_sessions is None or str(session_id) in self.allowed_sessions
 
     def to_caller_identity(self) -> Any:
         """Convert verified transport AuthContext into an immutable CallerIdentity."""
@@ -72,12 +147,13 @@ class AuthContext:
         )
 
         if self.transport == "stdio":
+            is_unverified = self.auth_method == "unverified"
             return CallerIdentity(
                 principal_id=self.subject,
                 principal_type=PrincipalType.AGENT,
                 interface=InterfaceType.MCP_STDIO,
-                trust_source=TrustSource.LOCAL_STDIO,
-                authenticated=True,
+                trust_source=TrustSource.UNVERIFIED if is_unverified else TrustSource.LOCAL_STDIO,
+                authenticated=not is_unverified,
                 scopes=tuple(sorted(self.scopes)),
             )
 
@@ -146,6 +222,7 @@ class SecurityMiddleware:
         static_admin_token: Optional[str] = None,
         allow_static_admin: bool = True,
         static_admin_scopes: Optional[Iterable[OperationType | str]] = None,
+        static_admin_allowed_sessions: Optional[Iterable[str]] = None,
     ) -> None:
         self._secrets: list[bytes] = [
             s.encode("utf-8") if isinstance(s, str) else s
@@ -163,9 +240,17 @@ class SecurityMiddleware:
             )
         else:
             self.static_admin_scopes = ALL_SCOPES
+        self.static_admin_allowed_sessions: Optional[FrozenSet[str]] = (
+            frozenset(str(s) for s in static_admin_allowed_sessions)
+            if static_admin_allowed_sessions is not None
+            else None
+        )
 
     @staticmethod
-    def stdio_context(scopes: Iterable[str] = ALL_SCOPES) -> AuthContext:
+    def stdio_context(
+        scopes: Iterable[str] = ALL_SCOPES,
+        allowed_sessions: Optional[Iterable[str]] = None,
+    ) -> AuthContext:
         """Implicit local-operator AuthContext for stdio transport."""
         return AuthContext(
             subject="local-stdio-operator",
@@ -174,6 +259,11 @@ class SecurityMiddleware:
             client_ip="127.0.0.1",
             auth_method="local_stdio",
             principal_type="agent",
+            allowed_sessions=(
+                frozenset(str(s) for s in allowed_sessions)
+                if allowed_sessions is not None
+                else None
+            ),
         )
 
     def issue_token(
@@ -181,14 +271,17 @@ class SecurityMiddleware:
         subject: str,
         scopes: Iterable[OperationType | str],
         ttl_seconds: int = 3600,
+        allowed_sessions: Optional[Iterable[str]] = None,
     ) -> str:
         """Issue an HMAC-SHA256 signed scoped bearer token."""
         scope_strs = [s.value if isinstance(s, OperationType) else str(s) for s in scopes]
-        payload = {
+        payload: dict[str, Any] = {
             "sub": subject,
             "scopes": scope_strs,
             "exp": int(time.time()) + ttl_seconds,
         }
+        if allowed_sessions is not None:
+            payload["allowed_sessions"] = sorted({str(s) for s in allowed_sessions})
         payload_b64 = (
             base64.urlsafe_b64encode(
                 json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -281,20 +374,34 @@ class SecurityMiddleware:
                 mtls_fingerprint=mtls_fp,
                 auth_method="static_admin_token",
                 principal_type="integration",
+                allowed_sessions=self.static_admin_allowed_sessions,
             )
         else:
             claims = self._verify_hmac_token(token)
             if claims is None:
                 raise AuthError("Invalid or expired HMAC token", status_code=401)
+            raw_scopes = claims.get("scopes", [])
+            if not isinstance(raw_scopes, list):
+                raise AuthError("Invalid scopes claim in HMAC token", status_code=401)
+            raw_allowed_sessions = claims.get("allowed_sessions")
+            allowed_sessions: Optional[FrozenSet[str]] = None
+            if raw_allowed_sessions is not None:
+                if not isinstance(raw_allowed_sessions, list):
+                    raise AuthError("Invalid allowed_sessions claim in HMAC token", status_code=401)
+                allowed_sessions = frozenset(str(s) for s in raw_allowed_sessions)
             ctx = AuthContext(
-                subject=str(claims.get("sub", "unknown")),
-                scopes=frozenset(str(s) for s in claims.get("scopes", [])),
+                subject=str(claims.get("sub", "")),
+                scopes=frozenset(str(s) for s in raw_scopes),
                 transport="http",
                 client_ip=client_ip,
                 mtls_fingerprint=mtls_fp,
                 auth_method="hmac_bearer",
                 principal_type=str(claims.get("principal_type", "agent")),
+                allowed_sessions=allowed_sessions,
             )
+
+        if not ctx.to_caller_identity().is_verified:
+            raise AuthError("Caller identity could not be verified", status_code=401)
 
         if not ctx.has_scope(operation):
             raise AuthError(

@@ -268,7 +268,7 @@ async def test_mcp_invalid_input_and_storage_failures_are_safe(monkeypatch):
         async def unavailable(*args, **kwargs):
             raise sqlite3.OperationalError("private synthetic storage path")
 
-        monkeypatch.setattr(store, "get_graph", unavailable)
+        monkeypatch.setattr("ether.mcp.server.query_nodes_projected", unavailable)
         failed = await server.call_tool("inspect_entity", {"entity_id": "fixture"})
         assert failed.is_error
         payload = json.loads(failed.content[0].text)

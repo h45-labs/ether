@@ -317,6 +317,10 @@ class StorageSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    capture_evidence: bool = Field(
+        default=False,
+        description="Retain separate bounded, redacted action evidence on local disk.",
+    )
     max_disk_mb: int = Field(
         default=1000,
         ge=1,

@@ -147,7 +147,13 @@ class VectorIndex:
         include_stale: bool = False,
     ) -> List[Dict[str, Any]]:
         """Semantic search against session findings using offline vector embeddings."""
-        if not query or not query.strip() or not self.sqlite_vec_available or sqlite_vec is None:
+        if (
+            limit <= 0
+            or not query
+            or not query.strip()
+            or not self.sqlite_vec_available
+            or sqlite_vec is None
+        ):
             return []
 
         engine = get_embedding_engine()
@@ -176,11 +182,17 @@ class VectorIndex:
             sql += " AND n.schema_type = ?"
             params.append(schema_type)
 
-        sql += " ORDER BY sub.distance ASC LIMIT ?"
+        sql += " ORDER BY sub.distance ASC, n.id ASC LIMIT ?"
         params.append(limit)
 
-        cursor = await db.execute(sql, params)
-        rows = await cursor.fetchall()
+        try:
+            cursor = await db.execute(sql, params)
+            rows = await cursor.fetchall()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower() or "vec0" in str(e).lower():
+                logger.warning("Optional vector index unavailable during query: %s", e)
+                return []
+            raise
 
         results: List[Dict[str, Any]] = []
         for r in rows:

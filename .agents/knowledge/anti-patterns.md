@@ -58,3 +58,5 @@
 - Reject unrecognized plugin trust modes before loading adapters. Verify signed fixtures with both hex and Base64 keys.
 
 - Count stored graph nodes when benchmarking scale. Inserting service findings can also create host nodes.
+
+- Keep related projections in a single read transaction so a concurrent commit cannot mix graph versions.

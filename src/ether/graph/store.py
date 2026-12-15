@@ -12,7 +12,7 @@ import re
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import aiosqlite
@@ -22,7 +22,7 @@ try:
 except ImportError:
     sqlite_vec = None
 
-from ether.graph.decay import TemporalDecayEngine
+from ether.graph.decay import DECAY_DEADLINE, TemporalDecayEngine
 from ether.graph.identity import IdentityAnchoringEngine
 from ether.graph.merger import _hydrate_node_row
 from ether.graph.query import (
@@ -31,6 +31,7 @@ from ether.graph.query import (
     query_nodes_projected,
     traverse_edges_cte,
 )
+from ether.graph.search import FtsIndex, GraphSearchEngine, build_search_text
 from ether.graph.timeline import ActionTimelineRepository
 from ether.graph.vector_index import VectorIndex
 from ether.graph.write_queue import UpsertResult, WriteQueue
@@ -192,6 +193,8 @@ class GraphStore:
             max_batch_size=max_batch,
         )
         self.vector_index = VectorIndex()
+        self.fts_index = FtsIndex()
+        self.search_engine = GraphSearchEngine(self.fts_index, self.vector_index)
         self._read_pool: List[aiosqlite.Connection] = []
         self._read_pool_lock: Optional[asyncio.Lock] = None
 
@@ -253,6 +256,8 @@ class GraphStore:
                 if self.db_path != ":memory:":
                     await self._conn.execute("PRAGMA journal_mode = WAL")
                     await self._conn.execute("PRAGMA synchronous = NORMAL")
+                    # Limit cache growth to the writer while batching secondary index updates.
+                    await self._conn.execute("PRAGMA cache_size = -16384")
                 if self.db_path != ":memory:" and os.path.exists(self.db_path):
                     try:
                         os.chmod(self.db_path, 0o600)
@@ -263,6 +268,21 @@ class GraphStore:
     def get_read_conn(self):
         """Acquire a read-only database connection context manager from the reader pool."""
         return self._get_read_conn()
+
+    @asynccontextmanager
+    async def read_snapshot(self):
+        """Keep related projections on one committed view and release it before pooling."""
+        async with self.get_read_conn() as db:
+            previous = db.row_factory
+            db.row_factory = aiosqlite.Row
+            try:
+                await db.execute("BEGIN")
+                try:
+                    yield db
+                finally:
+                    await db.rollback()
+            finally:
+                db.row_factory = previous
 
     async def run_write_operation(
         self,
@@ -293,6 +313,10 @@ class GraphStore:
             ):
                 await db.execute("DROP TABLE IF EXISTS vec_findings")
             await db.executescript(SCHEMA_DDL)
+            await db.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_nodes_decay ON nodes(session_id, ({DECAY_DEADLINE}))"
+            )
+            await self.fts_index.initialize(db)
             if self.vector_index.sqlite_vec_available:
                 await db.execute(VECTOR_DDL)
             await db.commit()
@@ -754,6 +778,7 @@ class GraphStore:
         async def _op(db: aiosqlite.Connection) -> None:
             await db.execute("PRAGMA foreign_keys = ON")
             await self.vector_index.delete_workspace_vectors(db, workspace_id)
+            await self.fts_index.delete_workspace_fts(db, workspace_id)
             await db.execute(
                 """
                 DELETE FROM notes
@@ -776,6 +801,7 @@ class GraphStore:
         async def _op(db: aiosqlite.Connection) -> None:
             await db.execute("PRAGMA foreign_keys = ON")
             await self.vector_index.delete_session_vectors(db, session_id)
+            await self.fts_index.delete_session_fts(db, session_id)
             await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             await db.execute(
                 "DELETE FROM notes WHERE (scope_type = 'session' AND scope_id = ?) OR (scope_type = 'learning' AND scope_id = ?)",
@@ -939,6 +965,44 @@ class GraphStore:
                         )
 
         return node_ids
+
+    async def persist_offline_batch(
+        self,
+        session_id: str,
+        findings: Sequence[BaseFinding],
+        source_id: str,
+        persist_metadata: Callable[[aiosqlite.Connection], Any],
+    ) -> None:
+        """Commit offline evidence and graph rows together without firing reactive hooks."""
+
+        async def write(db: aiosqlite.Connection) -> list[str]:
+            async with db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)) as cur:
+                if not await cur.fetchone():
+                    raise ValueError("Unknown destination session")
+            if not await persist_metadata(db) or not findings:
+                return []
+            _, ids, parents, associations = await self._raw_upsert_findings_batch(
+                db, session_id, list(findings), source_id
+            )
+            return [*ids, *parents, *associations]
+
+        ids = await self.run_write_operation(write, session_id=session_id)
+        bloom = self._get_bloom(session_id)
+        for node_id in ids:
+            bloom.add(node_id)
+
+    def decode_node_data(self, schema_type: str, raw: str) -> dict[str, Any]:
+        """Apply the same decryption and expiry policy to projected graph data."""
+        data = json.loads(raw)
+        if self._crypto_engine is not None:
+            data = self._crypto_engine.decrypt_finding_data(schema_type, data)
+        return data
+
+    def encode_observation(self, schema_type: str, data: dict[str, Any]) -> str:
+        """Protect sensitive observation fields with the configured graph key."""
+        if self._crypto_engine is not None:
+            data = self._crypto_engine.encrypt_finding_data(schema_type, data)
+        return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     async def _raw_upsert_findings_batch(
         self,
@@ -1229,18 +1293,47 @@ class GraphStore:
                 [(r[0], r[1], r[2], r[3], action_id) for r in rel_edges],
             )
 
-        # 5. Vector Indexing in vec_findings (sqlite-vec)
+        # 5. Vector & FTS5 Indexing (redacting sensitive fields when crypto_engine is active)
+        is_encrypted = self._crypto_engine is not None
+        if is_encrypted:
+            from ether.graph.crypto import CryptoEngine
         node_texts = []
+        fts_rows = []
         for nid, finding in dict(zip(node_ids, findings, strict=True)).items():
             meta = node_metadata[nid]
             try:
-                merged_finding = finding.model_copy(
-                    update={"data": meta["data"], "status": meta["status"]}
+                safe_data = (
+                    CryptoEngine.redact_finding_data(meta["data"], replacement="")
+                    if is_encrypted
+                    else meta["data"]
                 )
-                node_texts.append((nid, merged_finding.to_semantic_text()))
+                safe_pik = (
+                    CryptoEngine.redact_finding_data(meta["pik"], replacement="")
+                    if is_encrypted
+                    else meta["pik"]
+                )
+                merged_finding = finding.model_copy(
+                    update={"pik": safe_pik, "data": safe_data, "status": meta["status"]}
+                )
+                sem_text = merged_finding.to_semantic_text()
+                node_texts.append((nid, sem_text))
+                fts_rows.append(
+                    (
+                        nid,
+                        meta["schema_type"],
+                        build_search_text(
+                            meta["schema_type"],
+                            safe_pik,
+                            safe_data,
+                            semantic_text=sem_text,
+                            redact_sensitive=is_encrypted,
+                        ),
+                    )
+                )
             except Exception:
                 pass
         await self.vector_index.sync_node_embeddings(db, node_texts, session_id=session_id)
+        await self.fts_index.sync_node_texts(db, fts_rows, session_id=session_id)
 
         return node_ids, unique_node_ids, parent_nodes, assoc_nodes
 
@@ -1358,7 +1451,7 @@ class GraphStore:
             with added 'similarity' and 'distance' fields.
         """
         async with self._get_read_conn() as db:
-            return await self.vector_index.semantic_search(
+            results = await self.vector_index.semantic_search(
                 db,
                 session_id=session_id,
                 query=query,
@@ -1366,6 +1459,63 @@ class GraphStore:
                 min_score=min_score,
                 schema_type=schema_type,
                 include_stale=include_stale,
+            )
+            if self._crypto_engine is not None:
+                for item in results:
+                    if isinstance(item.get("data"), dict):
+                        item["data"] = self._crypto_engine.decrypt_finding_data(
+                            item.get("schema_type", ""), item["data"]
+                        )
+            return results
+
+    async def keyword_search(
+        self,
+        session_id: str,
+        query: str,
+        limit: int = 10,
+        schema_type: Optional[str] = None,
+        include_stale: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Session-scoped BM25 keyword search using local SQLite FTS5."""
+        async with self._get_read_conn() as db:
+            return await self.fts_index.keyword_search(
+                db,
+                session_id=session_id,
+                query=query,
+                limit=limit,
+                schema_type=schema_type,
+                include_stale=include_stale,
+                crypto_engine=self._crypto_engine,
+            )
+
+    async def search_findings(
+        self,
+        session_id: str,
+        query: str = "",
+        limit: int = 10,
+        schema_type: Optional[str] = None,
+        node_id: Optional[str] = None,
+        anchor_hash: Optional[str] = None,
+        pik: Optional[Dict[str, Any]] = None,
+        include_stale: bool = False,
+        use_semantic: bool = True,
+        min_semantic_score: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Scoped ranked search: exact/structured -> FTS5 keyword -> optional sqlite-vec."""
+        async with self._get_read_conn() as db:
+            return await self.search_engine.search(
+                db,
+                session_id=session_id,
+                query=query,
+                limit=limit,
+                schema_type=schema_type,
+                node_id=node_id,
+                anchor_hash=anchor_hash,
+                pik=pik,
+                include_stale=include_stale,
+                use_semantic=use_semantic,
+                min_semantic_score=min_semantic_score,
+                crypto_engine=self._crypto_engine,
             )
 
     async def reconcile_state_decay(
@@ -1411,6 +1561,10 @@ class GraphStore:
             effective_now = effective_now.replace(tzinfo=UTC)
 
         async def _op(db: aiosqlite.Connection) -> int:
+            cutoff = (effective_now - timedelta(seconds=max_age_seconds)).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            await self.fts_index.purge_stale_fts(db, session_id, cutoff)
             pruned = await TemporalDecayEngine.prune_stale_nodes(
                 db,
                 session_id,
@@ -1619,16 +1773,36 @@ class GraphStore:
 
         async def _op(db: aiosqlite.Connection) -> None:
             cursor = await db.execute(
-                "SELECT data_json FROM nodes WHERE session_id = ? AND id = ?", (session_id, node_id)
+                "SELECT schema_type, pik_json, data_json FROM nodes WHERE session_id = ? AND id = ?",
+                (session_id, node_id),
             )
             row = await cursor.fetchone()
             if not row:
                 return
-            current_data = json.loads(row[0] or "{}")
+            schema_type = row[0]
+            pik_data = json.loads(row[1] or "{}")
+            current_data = json.loads(row[2] or "{}")
             current_data.update(updates)
             await db.execute(
                 "UPDATE nodes SET data_json = ? WHERE session_id = ? AND id = ?",
                 (json.dumps(current_data), session_id, node_id),
+            )
+            is_encrypted = self._crypto_engine is not None
+            await self.fts_index.sync_node_texts(
+                db,
+                [
+                    (
+                        node_id,
+                        schema_type,
+                        build_search_text(
+                            schema_type,
+                            pik_data,
+                            current_data,
+                            redact_sensitive=is_encrypted,
+                        ),
+                    )
+                ],
+                session_id=session_id,
             )
             await db.execute(
                 """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
@@ -1979,6 +2153,27 @@ class GraphStore:
                         """INSERT INTO nodes (session_id, id, schema_type, pik_json, data_json, status, action_id, created_at, updated_at)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         nodes_to_insert,
+                    )
+                    is_encrypted = self._crypto_engine is not None
+                    fts_import_rows = []
+                    for row_tuple in nodes_to_insert:
+                        try:
+                            fts_import_rows.append(
+                                (
+                                    row_tuple[1],
+                                    row_tuple[2],
+                                    build_search_text(
+                                        row_tuple[2],
+                                        json.loads(row_tuple[3] or "{}"),
+                                        json.loads(row_tuple[4] or "{}"),
+                                        redact_sensitive=is_encrypted,
+                                    ),
+                                )
+                            )
+                        except Exception:
+                            pass
+                    await self.fts_index.sync_node_texts(
+                        db, fts_import_rows, session_id=src_session_id
                     )
 
                 cursor_edges = await db.execute(

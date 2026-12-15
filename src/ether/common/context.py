@@ -24,6 +24,8 @@ class ExecutionContext:
 
     scope: Optional[EngagementScope] = None
 
+    evidence_writer: Optional[Any] = None
+
     async def spool_line(self, line: str, is_error: bool = False) -> None:
         """Stream raw wire or process output text to disk spooler and listeners."""
         if self.spool_fn is not None:

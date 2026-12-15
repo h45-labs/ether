@@ -25,3 +25,9 @@
 Use GraphStore.query_nodes for a bounded session page. It validates filter, projection and sort fields and appends ID ordering for ties. Use traverse_edges for depth-limited, cycle-aware reads. Service edges may be has_service or hosts_service. Count each target once. Retain historical hosts edges on read without rewriting stored evidence.
 
 Replay only into independent disposable storage. A missing session creation event marks historical input as incomplete. Compare canonical logical bytes and verify the original seal independently. Replay events can contain notes, so exported event payloads must apply the same redaction as the notes table. Keep vector DDL separate from the mandatory tables so exact reads work without the optional extension.
+
+## Wave 3 graph reads
+
+Use GraphStore.read_snapshot for multiple projections that must see a single commit. Preserve the data decoder when projecting encrypted fields. The temporal decay deadline expression must be identical in the SQLite index and the candidate query. Compare a diff with its expected node IDs before reporting latency.
+
+Keyword search uses the local FTS5 index for indexed findings. Exact, keyword and vector matches have distinct ranks. A missing optional index degrades discovery. Existing databases may lack index entries for observations written before this feature. Full reports and tree exports still assemble their paginated results in memory. The tier0 AST gate detects direct full-load calls and cannot establish a memory bound on its own.

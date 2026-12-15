@@ -29,6 +29,12 @@ from uuid import UUID
 logger = logging.getLogger(__name__)
 
 from ether.common.context import ExecutionContext
+from ether.common.evidence import (
+    EvidenceCaptureWriter,
+    EvidenceManifest,
+    EvidenceVerificationResult,
+    verify_evidence,
+)
 from ether.common.forensic_log import ForensicLogManager, LogSpooler
 from ether.common.secure_memory import wipe_credentials
 from ether.core.executor import Executor, sanitize_subprocess_env
@@ -326,6 +332,9 @@ class ExecutionSession:
         self._session_cwd: Dict[str, str] = {}
         self.closed_job_ids: set[str] = set()
         self._job_spoolers: Dict[UUID, LogSpooler] = {}
+        self._job_evidence: Dict[UUID, EvidenceCaptureWriter] = {}
+        self._evidence_manifests: Dict[UUID, EvidenceManifest] = {}
+        self._evidence_manifest_paths: Dict[UUID, Path] = {}
         self._cancelling_jobs: set[UUID] = set()
         self._terminal_emitted: set[UUID] = set()
         self._outcome_reports: Dict[UUID, ExecutionOutcomeReport] = {}
@@ -389,6 +398,17 @@ class ExecutionSession:
     def get_outcome_report(self, action_id: UUID) -> Optional[ExecutionOutcomeReport]:
         """Return the terminal phase outcome report for an action, if completed."""
         return self._outcome_reports.get(action_id)
+
+    def get_action_evidence_manifest(self, action_id: UUID) -> Optional[EvidenceManifest]:
+        """Return the finalized EvidenceManifest for an action, if captured."""
+        return self._evidence_manifests.get(action_id)
+
+    def verify_action_evidence(self, action_id: UUID) -> Optional[EvidenceVerificationResult]:
+        """Verify the captured evidence manifest and artifact on disk for an action."""
+        manifest_path = self._evidence_manifest_paths.get(action_id)
+        if manifest_path is None:
+            return None
+        return verify_evidence(manifest_path)
 
     def get_job(self, action_id: UUID) -> Optional[JobStatus]:
         return self._active_jobs.get(action_id)
@@ -684,6 +704,19 @@ class ExecutionSession:
         )
         log_file_path = str(log_path)
         self._job_spoolers[action.action_id] = spooler
+        storage = getattr(getattr(self.gateway, "settings", None), "storage", None)
+        if getattr(storage, "capture_evidence", False) is True:
+            try:
+                self._job_evidence[action.action_id] = EvidenceCaptureWriter(
+                    session_id=str(action.session_id),
+                    action_id=str(action.action_id),
+                    tool=action.tool_name,
+                    target=target_val,
+                    data_dir=self.data_dir,
+                )
+            except (OSError, ValueError):
+                self._job_spoolers.pop(action.action_id).close()
+                raise
         flags_val = action.params.get("flags", "") if action.params else ""
         if isinstance(flags_val, list):
             cmd_raw = " ".join(str(x) for x in flags_val)
@@ -768,6 +801,15 @@ class ExecutionSession:
             except OSError as exc:
                 logger.warning("Failed fallback log write to %s: %s", log_file_path, exc)
 
+        evidence_writer = self._job_evidence.get(action_id)
+        if evidence_writer is not None and not isinstance(self.runner, Executor):
+            try:
+                evidence_writer.record_stream(
+                    "stderr" if is_error else "stdout", text.encode("utf-8", "replace")
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("Failed evidence capture write for %s: %s", action_id, exc)
+
         await self._emit_event(
             action_id, ExecutionChunk(action_id=action_id, text=text, is_error=is_error)
         )
@@ -801,6 +843,25 @@ class ExecutionSession:
                 f"\n\n=== {end_label}: {datetime.now(UTC).isoformat()} [{status_str}] ===\n"
             )
             spooler.close()
+
+        evidence_writer = self._job_evidence.pop(action.action_id, None)
+        if evidence_writer is not None:
+            outcome_fn = getattr(self.runner, "get_run_outcome", None)
+            runner_outcome = outcome_fn(str(action.action_id)) if callable(outcome_fn) else None
+            try:
+                manifest = evidence_writer.finalize(
+                    exit_code=job.exit_code,
+                    timed_out=bool(getattr(runner_outcome, "timed_out", False)),
+                    tarpit_aborted=bool(getattr(runner_outcome, "tarpit_aborted", False)),
+                    cancelled=bool(getattr(runner_outcome, "cancelled", False)),
+                    stream_errors=tuple(
+                        "stream_error" for _ in getattr(runner_outcome, "stream_errors", ())
+                    ),
+                )
+                self._evidence_manifests[action.action_id] = manifest
+                self._evidence_manifest_paths[action.action_id] = evidence_writer.manifest_path
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("Failed to finalize evidence for %s: %s", action.action_id, exc)
 
         target_str = (
             str(action.params.get("target") or action.params.get("url") or "")
@@ -1299,6 +1360,9 @@ class ExecutionSession:
             timeout_seconds=getattr(action, "timeout_seconds", None),
             runner=self.runner,
             spool_fn=handle_spool,
+            evidence_writer=self._job_evidence.get(action.action_id)
+            if isinstance(self.runner, Executor)
+            else None,
             scope=getattr(self.gateway, "scope", None),
         )
 

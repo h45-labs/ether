@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import re
 import sys
 from typing import List, Optional
 
@@ -42,7 +43,12 @@ from ether.cli.commands.telemetry import (
     handle_telemetry_health,
     handle_telemetry_snapshot,
 )
-from ether.cli.commands.tool import handle_tool_info, handle_tool_list, handle_tool_search
+from ether.cli.commands.tool import (
+    handle_tool_info,
+    handle_tool_list,
+    handle_tool_preview,
+    handle_tool_search,
+)
 from ether.cli.context import (
     EXIT_RUNTIME_ERROR,
     EXIT_SUCCESS,
@@ -50,15 +56,39 @@ from ether.cli.context import (
     CliContext,
     SessionArgumentError,
 )
-from ether.cli.formatters import print_error
+from ether.cli.output import detect_output_flags, emit_error_response, emit_json_response
 
 _SESSION_OPTIONS = ("-s", "--session-id", "--session")
 _GLOBAL_VALUE_OPTIONS = {"--data-dir", "--db", "--tools", "--policy", "--config"}
+_GLOBAL_BOOL_OPTIONS = {"-j", "--json", "-q", "--quiet", "-v", "--verbose"}
+_ROOT_HELP_OR_VERSION = {"-h", "--help", "-V", "--version"}
+_ETHER_OPTIONS = (
+    _GLOBAL_VALUE_OPTIONS | _GLOBAL_BOOL_OPTIONS | set(_SESSION_OPTIONS) | {"-V", "--version"}
+)
+_BUILTIN_SUBCOMMANDS = frozenset(
+    {
+        "doctor",
+        "tool",
+        "run",
+        "session",
+        "graph",
+        "telemetry",
+        "logs",
+        "mcp",
+        "pipeline",
+        "drift",
+        "config",
+        "status",
+        "ps",
+        "kill",
+        "report",
+    }
+)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Construct the Ether CLI argument parser with noun-verb subcommands."""
-    common_options = argparse.ArgumentParser(add_help=False)
+def _build_common_options_parser(*, exit_on_error: bool = True) -> argparse.ArgumentParser:
+    """Construct shared global Ether options without -h/--help."""
+    common_options = argparse.ArgumentParser(add_help=False, exit_on_error=exit_on_error)
     common_options.add_argument(
         "--data-dir",
         metavar="PATH",
@@ -85,6 +115,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output in machine-readable JSON format",
     )
     common_options.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Suppress non-essential progress and informational output",
+    )
+    common_options.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -103,6 +140,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="Path to Ether config.toml (default: ~/.ether/config.toml)",
     )
+    return common_options
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the Ether CLI argument parser with noun-verb subcommands."""
+    common_options = _build_common_options_parser()
 
     parser = argparse.ArgumentParser(
         prog="ether",
@@ -144,6 +187,13 @@ def build_parser() -> argparse.ArgumentParser:
         "info", parents=[common_options], help="Show details for a tool"
     )
     tool_info_p.add_argument("name", help="Name of the tool to inspect")
+    preview = tool_subs.add_parser(
+        "preview",
+        parents=[common_options],
+        help="Inspect bundled metadata without loading an adapter",
+    )
+    preview.add_argument("name", help="Bundled operation name")
+    preview.add_argument("--input-schema", help="Check compatibility with this input schema")
 
     # 3. run
     run_parser = subparsers.add_parser(
@@ -712,12 +762,12 @@ def normalize_cli_args(argv: Optional[List[str]] = None) -> List[str]:
     prefix = argv[: subcmd_idx + 1]
     rest = argv[subcmd_idx + 1 :]
 
-    # Hoist boolean flags (-j, --json, -v, --verbose) appearing before sub-actions to preserve symmetry
+    # Hoist boolean flags (-j, --json, -q, --quiet, -v, --verbose) appearing before sub-actions to preserve symmetry
     if subcmd in ("session", "tool", "telemetry", "drift") and rest:
         hoisted_flags = []
         cleaned_rest = []
         for t in rest:
-            if t in ("-j", "--json", "-v", "--verbose"):
+            if t in ("-j", "--json", "-q", "--quiet", "-v", "--verbose"):
                 hoisted_flags.append(t)
             else:
                 cleaned_rest.append(t)
@@ -916,10 +966,195 @@ def normalize_cli_args(argv: Optional[List[str]] = None) -> List[str]:
     return prefix + rest
 
 
+def _reject_usage(
+    *,
+    error: str,
+    message: str,
+    next_step: str,
+    is_json: bool,
+    is_quiet: bool,
+) -> int:
+    """Emit a safe, stable CLI usage diagnostic and return EXIT_USAGE_ERROR."""
+    emit_error_response(
+        code="INVALID_ARGUMENT",
+        error=error,
+        phase="input",
+        message=message,
+        next_step=next_step,
+        exit_code=EXIT_USAGE_ERROR,
+        is_json=is_json,
+        is_quiet=is_quiet,
+        emit_stderr=not is_json,
+    )
+    return EXIT_USAGE_ERROR
+
+
+def _parse_preview_help_trailing(trailing: List[str]) -> tuple[bool, Optional[str], Optional[str]]:
+    """Parse trailing tokens after a registered operation name for passive --help preview.
+
+    Returns (is_valid, input_schema, error_kind) where error_kind is one of
+    'misplaced_option', 'unsupported_shorthand', or 'invalid_help_args'.
+    """
+    has_help = False
+    input_schema: Optional[str] = None
+    has_input_schema = False
+    idx = 0
+    while idx < len(trailing):
+        token = trailing[idx]
+        opt_name, has_eq, opt_val = token.partition("=")
+        if opt_name in _ETHER_OPTIONS:
+            return False, None, "misplaced_option"
+        if token in ("-h", "--help"):
+            if has_help:
+                return False, None, "invalid_help_args"
+            has_help = True
+            idx += 1
+            continue
+        if opt_name == "--input-schema":
+            if has_input_schema:
+                return False, None, "invalid_help_args"
+            if has_eq:
+                input_schema = opt_val
+                has_input_schema = True
+                idx += 1
+                continue
+            if idx + 1 >= len(trailing):
+                return False, None, "invalid_help_args"
+            input_schema = trailing[idx + 1]
+            has_input_schema = True
+            idx += 2
+            continue
+        if token.startswith("-"):
+            return False, None, "invalid_help_args" if has_help else "unsupported_shorthand"
+        return False, None, "invalid_help_args" if has_help else "unsupported_shorthand"
+
+    if not has_help:
+        return False, None, "unsupported_shorthand"
+    return True, input_schema, None
+
+
+def _resolve_shorthand_help(argv: List[str], *, is_json: bool, is_quiet: bool) -> Optional[int]:
+    """Route registered `NAME --help` to static preview and reject ambiguous/unknown shorthands."""
+    idx = 0
+    while idx < len(argv):
+        token = argv[idx]
+        if token in _ROOT_HELP_OR_VERSION or token == "--":
+            return None
+        if token in _GLOBAL_BOOL_OPTIONS:
+            idx += 1
+            continue
+        opt_name, has_eq, _ = token.partition("=")
+        if opt_name in _GLOBAL_VALUE_OPTIONS or opt_name in _SESSION_OPTIONS:
+            if has_eq:
+                idx += 1
+                continue
+            if idx + 1 >= len(argv):
+                return None
+            idx += 2
+            continue
+        if token.startswith("-"):
+            return None
+        break
+
+    if idx >= len(argv):
+        return None
+
+    op = argv[idx]
+    if op in _BUILTIN_SUBCOMMANDS:
+        return None
+
+    leading = argv[:idx]
+    trailing = argv[idx + 1 :]
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", op):
+        return _reject_usage(
+            error="UnknownOperation",
+            message="Unknown operation.",
+            next_step="Run 'ether --help' to inspect supported subcommands or 'ether tool list' for registered tools.",
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+
+    from ether.registry import discovery
+
+    try:
+        adapters = discovery.bundled_names()
+    except (OSError, ValueError, TypeError):
+        return _reject_usage(
+            error="UsageError",
+            message="Unable to verify bundled operations.",
+            next_step="Run 'ether --help' to inspect supported subcommands.",
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+
+    if op not in adapters:
+        return _reject_usage(
+            error="UnknownOperation",
+            message="Unknown operation.",
+            next_step="Run 'ether --help' to inspect supported subcommands or 'ether tool list' for registered tools.",
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+
+    is_valid, input_schema, error_kind = _parse_preview_help_trailing(trailing)
+    if not is_valid:
+        if error_kind == "misplaced_option":
+            return _reject_usage(
+                error="MisplacedOption",
+                message="Ether options must precede the operation name.",
+                next_step="Place Ether options before the operation name, e.g. 'ether --json <operation> --help'.",
+                is_json=is_json,
+                is_quiet=is_quiet,
+            )
+        if error_kind == "unsupported_shorthand":
+            return _reject_usage(
+                error="UnsupportedShorthand",
+                message="Direct execution shorthand is not enabled.",
+                next_step="Use 'ether run <tool> <target>' to execute or 'ether <tool> --help' to preview metadata.",
+                is_json=is_json,
+                is_quiet=is_quiet,
+            )
+        return _reject_usage(
+            error="UsageError",
+            message="Invalid arguments for operation help.",
+            next_step="Run 'ether <operation> --help [--input-schema SCHEMA]'.",
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+
+    common_parser = _build_common_options_parser(exit_on_error=False)
+    try:
+        args, unknown = common_parser.parse_known_args(leading)
+    except argparse.ArgumentError:
+        return _reject_usage(
+            error="UsageError",
+            message="Invalid CLI options before operation.",
+            next_step="Run 'ether --help' to inspect supported options.",
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+    if unknown:
+        return _reject_usage(
+            error="UsageError",
+            message="Invalid CLI options before operation.",
+            next_step="Run 'ether --help' to inspect supported options.",
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+    args.name = op
+    args.input_schema = input_schema
+    return handle_tool_preview(args)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """CLI execution entrypoint."""
     if argv is None:
         argv = sys.argv[1:]
+    is_json_raw, is_quiet_raw = detect_output_flags(argv)
+    shorthand_code = _resolve_shorthand_help(list(argv), is_json=is_json_raw, is_quiet=is_quiet_raw)
+    if shorthand_code is not None:
+        return shorthand_code
     normalized_argv = normalize_cli_args(argv)
     # Rewrite `--flags <val>` to `--flags=<val>` so argparse never treats `-p 80` or `-v` as a CLI option
     safe_argv: List[str] = []
@@ -932,12 +1167,42 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             safe_argv.append(tok)
             idx += 1
+    is_json_early, is_quiet_early = detect_output_flags(safe_argv)
     parser = build_parser()
-    args = parser.parse_args(safe_argv)
+    try:
+        args = parser.parse_args(safe_argv)
+    except SystemExit as exc:
+        if exc.code == 0 or not is_json_early:
+            raise
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="Invalid CLI arguments or unknown operation.",
+            next_step="Run 'ether --help' to inspect supported subcommands and options.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=True,
+            is_quiet=is_quiet_early,
+            emit_stderr=False,
+        )
+        return EXIT_USAGE_ERROR
 
     if not args.subcommand:
-        parser.print_help()
+        if is_json_early:
+            emit_json_response(
+                {
+                    "is_error": False,
+                    "status": "ok",
+                    "version": __version__,
+                    "message": "No subcommand provided. Run 'ether --help' for usage.",
+                }
+            )
+        elif not is_quiet_early:
+            parser.print_help()
         return EXIT_SUCCESS
+
+    if args.subcommand == "tool" and args.tool_action == "preview":
+        return handle_tool_preview(args)
 
     context = CliContext.from_args(args)
 
@@ -1009,7 +1274,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.drift_action == "audit":
                 return _run_coroutine(handle_drift_audit(args, context))
             else:
-                parser.print_help()
+                if context.is_json or context.is_quiet:
+                    emit_error_response(
+                        code="INVALID_ARGUMENT",
+                        error="UsageError",
+                        phase="input",
+                        message="Missing drift subcommand action.",
+                        next_step="Use 'ether drift export-baseline' or 'ether drift audit'.",
+                        exit_code=EXIT_USAGE_ERROR,
+                        is_json=context.is_json,
+                        is_quiet=context.is_quiet,
+                    )
+                else:
+                    parser.print_help()
                 return EXIT_USAGE_ERROR
 
         elif args.subcommand == "config":
@@ -1032,22 +1309,61 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _run_coroutine(handle_report(args, context))
 
         else:
-            parser.print_help()
+            if context.is_json or context.is_quiet:
+                emit_error_response(
+                    code="INVALID_ARGUMENT",
+                    error="UnknownOperation",
+                    phase="input",
+                    message=f"Unknown operation '{args.subcommand}'.",
+                    next_step="Run 'ether --help' to inspect supported subcommands.",
+                    exit_code=EXIT_USAGE_ERROR,
+                    is_json=context.is_json,
+                    is_quiet=context.is_quiet,
+                )
+            else:
+                parser.print_help()
             return EXIT_USAGE_ERROR
 
     except SessionArgumentError as exc:
-        print_error(str(exc))
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="SessionArgumentError",
+            phase="input",
+            message=str(exc),
+            next_step="Provide only one session ID via positional argument or --session-id.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=context.is_json,
+            is_quiet=context.is_quiet,
+        )
         return EXIT_USAGE_ERROR
     except KeyboardInterrupt:
-        print("\n[!] Ether operation interrupted by user.", file=sys.stderr)
+        emit_error_response(
+            code="NON_ZERO_EXIT",
+            error="KeyboardInterrupt",
+            phase="execution",
+            message="Ether operation interrupted by user.",
+            next_step="Re-run the command if needed.",
+            exit_code=EXIT_RUNTIME_ERROR,
+            is_json=context.is_json,
+            is_quiet=context.is_quiet,
+        )
         return EXIT_RUNTIME_ERROR
     except Exception as exc:
         if context.verbose:
             import traceback
 
             traceback.print_exc(file=sys.stderr)
-        else:
-            print_error(str(exc))
+        emit_error_response(
+            code="INTERNAL_ERROR",
+            error=type(exc).__name__,
+            phase="execution",
+            message=str(exc) if context.verbose else "Operation failed.",
+            next_step="Re-run with --verbose to inspect diagnostics.",
+            exit_code=EXIT_RUNTIME_ERROR,
+            is_json=context.is_json,
+            is_quiet=context.is_quiet,
+            emit_stderr=not context.verbose,
+        )
         return EXIT_RUNTIME_ERROR
 
 

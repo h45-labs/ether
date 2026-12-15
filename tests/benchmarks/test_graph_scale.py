@@ -46,6 +46,7 @@ async def test_paired_baseline_and_constrained_profiles_preserve_exact_reads() -
         eq = entry["equivalence"]
         assert eq["loaded_total_nodes"] == 100
         assert eq["loaded_nodes_match"] is True
+        assert eq["diff_matches"] is True
         assert eq["queried_nodes_match"] is True
         assert eq["session_isolated"] is True
         assert eq["integrity_ok"] is True
@@ -67,7 +68,7 @@ async def test_paired_baseline_and_constrained_profiles_preserve_exact_reads() -
 def test_negative_controls_catch_all_synthetic_regressions() -> None:
     nc = bench.run_negative_controls()
     assert nc["all_caught"] is True
-    assert len(nc["cases"]) == 5
+    assert len(nc["cases"]) == 7
 
 
 @pytest.mark.benchmark

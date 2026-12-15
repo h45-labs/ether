@@ -1,12 +1,31 @@
 """Handler for 'ether run <tool> <target>' command."""
 
-import sys
 from typing import Any
 
-from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
-from ether.cli.formatters import print_error, print_json
+from ether.cli.context import (
+    EXIT_MISSING_DEP,
+    EXIT_RUNTIME_ERROR,
+    EXIT_SUCCESS,
+    EXIT_USAGE_ERROR,
+    CliContext,
+)
+from ether.cli.output import (
+    emit_chunk,
+    emit_error_response,
+    emit_info,
+    emit_json_response,
+)
 from ether.gateway.gate import ActionGateway
 from ether.services.execution import SupervisedExecutionService
+
+
+def _resolve_error_exit_code(result: dict[str, Any]) -> int:
+    raw_exit = result.get("exit_code")
+    if raw_exit == EXIT_MISSING_DEP or result.get("error_category") == "BINARY_MISSING":
+        return EXIT_MISSING_DEP
+    if raw_exit == EXIT_USAGE_ERROR or result.get("error_category") == "INVALID_ARGUMENT":
+        return EXIT_USAGE_ERROR
+    return EXIT_RUNTIME_ERROR
 
 
 async def handle_run(args: Any, context: CliContext) -> int:
@@ -14,16 +33,36 @@ async def handle_run(args: Any, context: CliContext) -> int:
     tool_name = getattr(args, "tool", None)
     target = getattr(args, "target", None)
     flags = getattr(args, "flags", None)
+    is_json = context.is_json
+    is_quiet = getattr(context, "is_quiet", False)
+
     if not tool_name or not target:
-        print_error(
-            "Both tool and target are required. Usage: ether run <tool> <target> [flags...]"
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="InvalidArguments",
+            phase="input",
+            message="Both tool and target are required. Usage: ether run <tool> <target> [flags...]",
+            next_step="Provide both <tool> and <target>.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
         )
-        return EXIT_RUNTIME_ERROR
+        return EXIT_USAGE_ERROR
 
     registry = context.get_registry()
     if not registry.get_tool(tool_name):
-        print_error(f"Tool '{tool_name}' is not registered.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="BINARY_MISSING",
+            error="ToolNotFound",
+            phase="input",
+            message=f"Tool '{tool_name}' is not registered.",
+            next_step="Check registered tools via 'ether tool search' or 'ether tool list'.",
+            exit_code=EXIT_MISSING_DEP,
+            is_json=is_json,
+            is_quiet=is_quiet,
+            extra={"tool_name": tool_name},
+        )
+        return EXIT_MISSING_DEP
 
     gateway = ActionGateway(registry=registry, policy=context.policy, settings=context.settings)
     profile = getattr(args, "profile", None)
@@ -42,21 +81,14 @@ async def handle_run(args: Any, context: CliContext) -> int:
             gateway=gateway, store=store, default_caller=cli_caller
         )
 
-        if not context.is_json:
-            print(f"[*] Dispatching {tool_name} against {target} (Policy: {context.policy.value})")
-        else:
-            print(
-                f"[*] Dispatching {tool_name} against {target} (Policy: {context.policy.value})",
-                file=sys.stderr,
-            )
+        emit_info(
+            f"[*] Dispatching {tool_name} against {target} (Policy: {context.policy.value})",
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
 
         def _chunk_cb(text: str) -> None:
-            if not context.is_json:
-                sys.stdout.write(text)
-                sys.stdout.flush()
-            else:
-                sys.stderr.write(text)
-                sys.stderr.flush()
+            emit_chunk(text, is_json=is_json, is_quiet=is_quiet)
 
         result = await service.execute_tool(
             tool_name=tool_name,
@@ -71,29 +103,65 @@ async def handle_run(args: Any, context: CliContext) -> int:
         )
 
         if result.get("is_error"):
-            if context.is_json:
-                print_json({**result, "status": "error"})
+            exit_code = _resolve_error_exit_code(result)
+            if is_json:
+                emit_json_response({**result, "status": "error", "exit_code": exit_code})
             else:
-                if result.get("error") == "PreflightGateRejected":
-                    print_error("Preflight validation failed.")
-                print_error(result["message"])
-                print(f"Remedy: {result['next_step']}", file=sys.stderr)
-            return EXIT_RUNTIME_ERROR
+                emit_error_response(
+                    code=str(result.get("error_category") or "NON_ZERO_EXIT"),
+                    error=str(result.get("error") or ""),
+                    phase=result.get("phase"),
+                    message=str(result.get("message") or "Execution failed."),
+                    next_step=result.get("next_step") or result.get("remediation"),
+                    exit_code=exit_code,
+                    is_json=False,
+                    is_quiet=is_quiet,
+                )
+            return exit_code
 
-        if not context.is_json:
-            findings_count = result.get("findings_count", 0)
-            status = result.get("status", "completed")
-            print(f"\n[*] Execution finished (Status: {status}, Findings: {findings_count})")
+        if result.get("status") == "running":
+            if is_json:
+                emit_json_response(
+                    {
+                        "is_error": False,
+                        "action_id": result.get("action_id"),
+                        "session_id": result.get("session_id"),
+                        "tool_name": tool_name,
+                        "status": "running",
+                        "exit_code": EXIT_SUCCESS,
+                        "message": result.get("message"),
+                        "tokens_consumed": result.get("tokens_consumed", 0),
+                    }
+                )
+            else:
+                emit_info(
+                    f"\n[*] {result.get('message')}",
+                    is_json=False,
+                    is_quiet=is_quiet,
+                )
+            return EXIT_SUCCESS
+
+        findings_count = result.get("findings_count", 0)
+        status = result.get("status", "completed")
+        if is_json:
+            payload: dict[str, Any] = {
+                "is_error": False,
+                "action_id": result.get("action_id"),
+                "session_id": result.get("session_id"),
+                "tool_name": tool_name,
+                "status": status,
+                "exit_code": EXIT_SUCCESS,
+                "findings_count": findings_count,
+                "diff": result.get("diff"),
+            }
+            if "phase_outcomes" in result:
+                payload["phase_outcomes"] = result["phase_outcomes"]
+            emit_json_response(payload)
         else:
-            print_json(
-                {
-                    "action_id": result.get("action_id"),
-                    "session_id": result.get("session_id"),
-                    "tool_name": tool_name,
-                    "status": result.get("status"),
-                    "findings_count": result.get("findings_count", 0),
-                    "diff": result.get("diff"),
-                }
+            emit_info(
+                f"\n[*] Execution finished (Status: {status}, Findings: {findings_count})",
+                is_json=False,
+                is_quiet=is_quiet,
             )
 
         return EXIT_SUCCESS

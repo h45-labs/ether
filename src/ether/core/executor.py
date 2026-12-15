@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Coroutine, Dict, Optional, Tuple
 
 from ether.common import strip_ansi
+from ether.common.evidence import EvidenceCaptureWriter
 from ether.common.forensic_log import LogSpooler
 from ether.core.container import ContainerizedToolRunner
 from ether.graph.store import GraphStore
@@ -237,6 +238,7 @@ class Executor:
         on_output: Optional[Callable[[str], Any]] = None,
         on_error_output: Optional[Callable[[str], Any]] = None,
         timeout_seconds: Optional[int] = None,
+        evidence_writer: Optional[EvidenceCaptureWriter] = None,
     ) -> AsyncIterator[BaseFinding]:
         """Execute a tool adapter via CommandRunner protocol."""
         async for finding in self.run_tool(
@@ -252,6 +254,7 @@ class Executor:
             on_output=on_output,
             on_error_output=on_error_output,
             timeout_seconds=timeout_seconds,
+            evidence_writer=evidence_writer,
         ):
             yield finding
 
@@ -296,6 +299,7 @@ class Executor:
         on_error_output: Optional[Callable[[str], Coroutine]] = None,
         timeout_seconds: Optional[int] = None,
         log_file_path: Optional[str] = None,
+        evidence_writer: Optional[EvidenceCaptureWriter] = None,
     ) -> AsyncIterator[BaseFinding]:
         """
         Execute a tool adapter against a target finding and yield findings.
@@ -409,6 +413,14 @@ class Executor:
                 while True:
                     # 64KB read chunks for high-throughput stream draining without event loop starvation
                     chunk = await stream.read(65536)
+                    if chunk and evidence_writer is not None:
+                        try:
+                            evidence_writer.record_stream(
+                                "stdout" if is_stdout else "stderr", chunk
+                            )
+                        except (OSError, ValueError, RuntimeError) as cap_exc:
+                            stream_errors.append(cap_exc)
+                            logger.warning("Evidence capture error: %s", cap_exc)
                     raw_text = decoder.decode(chunk, final=not chunk)
                     if not chunk:
                         if raw_text:
@@ -565,6 +577,18 @@ class Executor:
             await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
             if spooler:
                 spooler.close()
+            if evidence_writer is not None:
+                try:
+                    evidence_writer.finalize(
+                        exit_code=process.returncode,
+                        timed_out=timed_out_flag[0],
+                        tarpit_aborted=tarpit_flag[0],
+                        cancelled=cancelled_flag[0],
+                        stream_errors=tuple(type(err).__name__ for err in stream_errors),
+                    )
+                except (OSError, ValueError, RuntimeError) as cap_exc:
+                    stream_errors.append(cap_exc)
+                    logger.warning("Evidence finalize error: %s", cap_exc)
 
             if tracking_id:
                 if process.returncode is not None:

@@ -37,3 +37,19 @@ The Wave 2 checkout based on 79a98af ran on Linux x86-64, an Intel Core i7-9750H
 The baseline process high-water mark increased by 481 MiB across the entire workload, including the explicit full load. The constrained profile ran second in the same process. Its high-water change cannot establish an independent peak. Both diff measurements exceeded the 250 ms target. The diff still reconciles state and reads the entire graph. Track the remaining hot paths under #38 and #39.
 
 The separate in-memory snapshot test recorded 601, 610, 620, 634 and 770 ms in ascending order. Nearest-rank p95 was 770 ms. Peak Python allocation during the separate traced snapshot was 1.93 MiB. This result covers snapshot compilation only.
+
+## Wave 3 local verification
+
+On the same workstation, the branch based on 76fd466 used the command above with `--sizes 100000 --profile baseline --warmup 0 --samples 3 --storage tempfile`. The seed was 42. The baseline included local FTS5 and sqlite-vec indexing. Each sample used a fresh database. The writer cache budget was 16 MiB. The constrained profile overrides it.
+
+| Measure | Observed | M2 target |
+| --- | ---: | ---: |
+| Median input findings per second | 2,158 | ≥ 2,000 |
+| Maximum ingest RSS growth | 36.0 MiB | < 50 MB |
+| Projected query p95 | 2.2 ms | < 100 ms |
+| Action diff p95 | 63.7 ms | < 250 ms |
+| Snapshot p95 | 715.7 ms | < 1,000 ms |
+
+The largest process high-water increase was 323.4 MiB including the deliberately unbounded reference load. This exceeds the ingest-only memory budget when measured across the entire workload. Three samples give a nearest-rank p95 equal to the slowest sample. These local results do not establish CI variance or the performance of every graph shape.
+
+The benchmark now compares the IDs returned in the action diff with the reference graph. Incorrect results or failed isolation checks fail the command even in advisory mode. Slow and incorrect diffs have separate negative controls. Latency and throughput remain advisory unless `--enforce` is selected.

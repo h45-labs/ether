@@ -165,3 +165,56 @@ def handle_tool_info(args: Any, context: CliContext) -> int:
         print(f"Output:      {', '.join(info['output_emits']) or 'None'}")
 
     return EXIT_SUCCESS
+
+
+def handle_tool_preview(args: Any) -> int:
+    """Read config without constructing a context, store, registry or execution session."""
+    from ether.cli.output import emit_error_response
+    from ether.config import EtherSettings
+    from ether.registry.discovery import preview_operation
+
+    as_json = bool(getattr(args, "json", False))
+    is_quiet = bool(getattr(args, "quiet", False))
+    try:
+        settings = EtherSettings.load(
+            data_dir=getattr(args, "data_dir", None),
+            config_path=getattr(args, "config", None),
+            cli_overrides={"gateway": {"policy": getattr(args, "policy", None)}},
+        )
+        if getattr(args, "tools", None) is not None or settings.paths.tools_dir is not None:
+            raise ValueError("Custom registries are unavailable in static preview")
+        result = preview_operation(
+            args.name,
+            policy=settings.gateway.policy,
+            input_schema=getattr(args, "input_schema", None),
+        )
+    except (OSError, ValueError, TypeError):
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="Invalid static preview request.",
+            next_step=(
+                "Check the bundled operation name, input schema and configuration. "
+                "Custom registries are unsupported."
+            ),
+            exit_code=2,
+            is_json=as_json,
+            is_quiet=is_quiet,
+            emit_stderr=not as_json,
+        )
+        return 2
+
+    if as_json:
+        print_json(result)
+    elif not is_quiet:
+        print(f"{result['name']} — {result['summary']}")
+        print("Configured policy", result["policy"])
+        print("Input schema", result["input_schema"] or "missing")
+        print("Accepts", ", ".join(result["accepts"]) or "unspecified")
+        print("Produces", ", ".join(result["produces"]) or "unspecified")
+        print("Missing requirements", ", ".join(result["missing"]) or "none")
+        print("Execution tier", result["constraints"]["tier"])
+        print("Default timeout (seconds)", result["constraints"]["default_timeout_seconds"])
+        print("Unverified checks", ", ".join(result["checks"]))
+    return EXIT_SUCCESS

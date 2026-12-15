@@ -342,3 +342,72 @@ def test_no_retired_host_references():
                 offenders.append(f"{relative}:{number}")
 
     assert not offenders, "Retired host references:\n" + "\n".join(sorted(offenders))
+
+
+FULL_SESSION_LOAD_METHODS = frozenset({"get_all_nodes", "get_all_edges"})
+FULL_LOAD_ALLOWLIST_MARKER = "ether-allow-full-load:"
+
+
+def find_disallowed_full_session_loads(src_root: Path = SRC_ROOT) -> list[str]:
+    """Return hot-path call sites invoking get_all_nodes/get_all_edges without cold-path allowlist."""
+    violations: list[str] = []
+    for py_file in sorted(_get_python_files(src_root)):
+        relative = py_file.relative_to(src_root)
+        if relative.as_posix() == "graph/store.py":
+            continue
+        source = py_file.read_text(encoding="utf-8")
+        lines = source.splitlines()
+        tree = ast.parse(source, filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                name = node.func.id
+            else:
+                continue
+            if name not in FULL_SESSION_LOAD_METHODS:
+                continue
+            line_idx = node.lineno - 1
+            candidate_lines = [lines[line_idx]] if 0 <= line_idx < len(lines) else []
+            if line_idx - 1 >= 0:
+                candidate_lines.append(lines[line_idx - 1])
+            if any(FULL_LOAD_ALLOWLIST_MARKER in line for line in candidate_lines):
+                continue
+            violations.append(f"{relative.as_posix()}:{node.lineno} calls {name}()")
+    return violations
+
+
+@pytest.mark.tier0
+def test_no_full_session_loads_in_hot_paths():
+    """Forbid get_all_nodes/get_all_edges in hot-path modules unless allowlisted as cold-path."""
+    violations = find_disallowed_full_session_loads(SRC_ROOT)
+    assert not violations, (
+        "Disallowed full-session load call sites in hot paths (use projected/bounded queries "
+        "or annotate cold-path exports with '# ether-allow-full-load: <reason>'):\n"
+        + "\n".join(violations)
+    )
+
+
+@pytest.mark.tier0
+def test_full_session_load_gate_allows_commented_cold_paths(tmp_path: Path):
+    """Verify the AST full-load gate catches hot-path calls and respects cold-path allowlists."""
+    (tmp_path / "graph").mkdir()
+    (tmp_path / "graph" / "store.py").write_text(
+        "async def get_all_nodes(self, sid):\n    return []\n", encoding="utf-8"
+    )
+    (tmp_path / "hot.py").write_text(
+        "async def f(store, sid):\n    return await store.get_all_nodes(sid)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "cold.py").write_text(
+        "async def export(store, sid):\n"
+        "    nodes = await store.get_all_nodes(sid)  # ether-allow-full-load: cold export\n"
+        "    edges = await store.get_all_edges(sid)  # ether-allow-full-load: cold export\n"
+        "    return nodes, edges\n",
+        encoding="utf-8",
+    )
+
+    violations = find_disallowed_full_session_loads(tmp_path)
+    assert violations == ["hot.py:2 calls get_all_nodes()"]
