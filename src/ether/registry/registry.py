@@ -2,6 +2,8 @@
 # Changes to this file require team agreement.
 """Dynamic tool discovery and loading."""
 
+import base64
+import binascii
 import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -9,6 +11,40 @@ from typing import Any, Dict, List, Optional
 from ether.registry.adapter import ToolAdapter, is_binary_available
 from ether.registry.loader import _find_bundled_tools_root, validate_bundled_assets
 from ether.registry.manifest import Manifest
+
+
+def _decode_trusted_public_key(raw_key: Any) -> bytes:
+    """Decode a 64-char hex or Base64-encoded 32-byte Ed25519 public key."""
+    if isinstance(raw_key, bytes):
+        if len(raw_key) != 32:
+            raise ValueError(
+                f"Invalid trusted_public_keys entry: expected 32-byte Ed25519 public key, got {len(raw_key)} bytes."
+            )
+        return raw_key
+    if not isinstance(raw_key, str):
+        raise ValueError(
+            f"Invalid trusted_public_keys entry: expected hex or Base64 string, got {type(raw_key).__name__}."
+        )
+    key = raw_key.strip()
+    if len(key) == 64:
+        try:
+            decoded = bytes.fromhex(key)
+        except ValueError as exc:
+            raise ValueError(
+                "Invalid trusted_public_keys entry: 64-character key is not valid hex."
+            ) from exc
+    else:
+        try:
+            decoded = base64.b64decode(key.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError, binascii.Error) as exc:
+            raise ValueError(
+                "Invalid trusted_public_keys entry: expected 64-char hex or Base64-encoded 32-byte Ed25519 public key."
+            ) from exc
+    if len(decoded) != 32:
+        raise ValueError(
+            f"Invalid trusted_public_keys entry: expected 32-byte Ed25519 public key, got {len(decoded)} bytes."
+        )
+    return decoded
 
 
 class _LazyToolEntry(dict):
@@ -111,14 +147,17 @@ class ToolRegistry:
         if reg_cfg is not None and (
             "trust_mode" in getattr(reg_cfg, "model_fields_set", set()) or not env_mode
         ):
-            mode_str = str(getattr(reg_cfg, "trust_mode", "strict")).lower()
+            mode_str = str(getattr(reg_cfg, "trust_mode", "strict")).strip().lower()
         else:
             mode_str = env_mode or "strict"
-        trust_mode = PluginTrustMode.STRICT if mode_str == "strict" else PluginTrustMode.DEV
+        if mode_str == "strict":
+            trust_mode = PluginTrustMode.STRICT
+        elif mode_str == "dev":
+            trust_mode = PluginTrustMode.DEV
+        else:
+            raise ValueError(f"Invalid plugin trust mode {mode_str!r}; expected 'strict' or 'dev'.")
         raw_keys = getattr(reg_cfg, "trusted_public_keys", None) or []
-        trusted_keys = [
-            bytes.fromhex(k) if len(k) == 64 else k.encode("utf-8") for k in raw_keys
-        ] or None
+        trusted_keys = [_decode_trusted_public_key(k) for k in raw_keys] or None
         loader = PluginLoader(trust_mode=trust_mode, trusted_public_keys=trusted_keys)
         return loader.load_verified_adapter(adapter_path, m_path)
 

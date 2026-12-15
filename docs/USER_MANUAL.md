@@ -79,6 +79,8 @@ Ether exposes MCP over stdio or SSE. See the [CLI and MCP inventory](claims.md#c
 
 *(Note: If installed via `pipx` without global PATH symlinks, replace `"command": "ether"` with `"command": "pipx"`, `"args": ["run", "ether-core", "mcp"]`.)*
 
+Use the MCP operation `search_tools` to discover registered tools. The bundled adapters use the package lockfile in strict mode.
+
 Ask the client to summarize an existing authorized session, cite its evidence and identify incomplete observations.
 
 *For complete MCP instructions, see the [Agent Telemetry & MCP Guide](how-to/agent-telemetry-mcp.md).*

@@ -1,5 +1,6 @@
 """Whois tool adapter."""
 
+import ipaddress
 import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -13,8 +14,14 @@ class WhoisAdapter(ToolAdapter):
     """Adapter for the whois client."""
 
     REGISTRAR_PATTERN = re.compile(r"Registrar:\s*(.*)", re.IGNORECASE)
-    ORG_PATTERN = re.compile(r"(?:Organization|Registrant Organization):\s*(.*)", re.IGNORECASE)
-    CIDR_PATTERN = re.compile(r"(?:CIDR|NetRange):\s*(.*)", re.IGNORECASE)
+    ORG_PATTERN = re.compile(
+        r"^[ \t]*(?:Organization|Registrant Organization|OrgName|org-name|owner):[ \t]*(\S.*)$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    NETNAME_PATTERN = re.compile(r"^[ \t]*netname:[ \t]*(\S.*)$", re.IGNORECASE | re.MULTILINE)
+    CIDR_PATTERN = re.compile(
+        r"^[ \t]*(?:CIDR|NetRange|inetnum|inet6num):[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE
+    )
 
     def validate_install(self) -> bool:
         return self.is_binary_available("whois")
@@ -54,7 +61,7 @@ class WhoisAdapter(ToolAdapter):
 
         registrar = self._extract(raw_stdout, self.REGISTRAR_PATTERN)
         org = self._extract(raw_stdout, self.ORG_PATTERN)
-        cidr = self._extract(raw_stdout, self.CIDR_PATTERN)
+        org = org or self._extract(raw_stdout, self.NETNAME_PATTERN)
 
         # 1. If we queried a domain, emit DomainInfo
         if target.schema_type == "dns.record":
@@ -62,8 +69,18 @@ class WhoisAdapter(ToolAdapter):
             yield DomainInfo.create(domain=domain, registrar=registrar, organization=org)
 
         # 2. Emit Netblock info if found
-        if cidr or org:
-            yield NetworkNetblock.create(cidr=cidr or "Unknown", organization=org)
+        seen = set()
+        for field in self.CIDR_PATTERN.findall(raw_stdout):
+            for item in field.split(","):
+                if "/" not in item:
+                    continue
+                try:
+                    cidr = str(ipaddress.ip_network(item.strip()))
+                except ValueError:
+                    continue
+                if cidr not in seen:
+                    seen.add(cidr)
+                    yield NetworkNetblock.create(cidr=cidr, organization=org)
 
         # 3. Emit host enrichment finding
         if target.schema_type == "network.host":

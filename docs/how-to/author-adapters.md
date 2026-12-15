@@ -68,8 +68,8 @@ tools/<tool_name>/
 Ether supports two execution tiers via a unified seam:
 
 * **Tier A: In-Process Async Coroutine (`tier = "coroutine"`)**:
-  Zero-fork, pure-async Python routines running directly inside the asyncio event loop (`http_probe`, `dnspython`). Extremely fast (<1ms latency), handles 10,000+ targets without process table exhaustion, and enforces SSRF/IMDS defenses.
-* **Tier B: External Binary Subprocess (`tier = "binary"`)**:
+  Zero-fork, pure-async Python routines running directly inside the asyncio event loop (`http_probe`, `dnspython`). These adapters must enforce the configured destination policy before network I/O.
+* **Tier B: External Binary Subprocess (`tier = "subprocess"`)**:
   Spawns external compiled binaries (`nmap`, `nuclei`, `ffuf`, `subfinder`) via supervised argument vectors (`asyncio.create_subprocess_exec`) with 64KB disk spooling, environment secret scrubbing, and bounded ring buffers.
 
 ---
@@ -84,7 +84,6 @@ description = "Network exploration tool and security / port scanner"
 category = "Network"
 categories = ["Network", "PortScan"]
 binary = "nmap"
-tier = "binary"
 
 [input]
 accepts = ["network.host"]

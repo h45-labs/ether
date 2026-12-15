@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ "main", "dev" ]
@@ -63,6 +66,9 @@ jobs:
 
       - name: Verify Schema Registry Documentation Sync
         run: uv run python3 scripts/generate_schema_registry.py --check
+
+      - name: Verify Supply Chain & Packaging Integrity
+        run: uv run pytest -q tests/unit/test_supply_chain_packaging.py --no-cov
 
   test:
     name: Test (Python ${{ matrix.python-version }})

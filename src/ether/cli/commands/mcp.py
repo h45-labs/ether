@@ -69,6 +69,7 @@ async def handle_mcp(args: Any, context: CliContext) -> int:
             default_session_id=session_id,
             policy=policy,
             registry=registry,
+            data_dir=context.data_dir,
             auth_token=auth_token,
             settings=context.settings,
             security_middleware=security_middleware,

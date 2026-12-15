@@ -2,7 +2,7 @@
 
 Every public number in `README.md`, `ROADMAP.md`, and `docs/` must appear here with a source and a verdict. If a claim is not measured, it is a **target**, not a claim.
 
-Last audited: **2026-11-29** on `dev@f48aa87`. Line numbers refer to the tree before this audit; the paths remain valid.
+The original audit used `dev@f48aa87` on 2026-11-29. Line references below are historical. Some README examples now live in the [user manual](USER_MANUAL.md).
 
 Verdicts:
 
@@ -46,6 +46,16 @@ Verdicts:
 | 19 | 100% idempotent graph ingestion | `README.md` 364 | PIK property tests; `WriteQueue` ownership test. | **PROVEN** | PIK merge semantics. |
 | 20 | 100% verifiable audit chain | `README.md` 363 | Ed25519 seal + tamper tests (`tests/security/test_adversarial_boundaries.py`). | **PROVEN** | Hash-chain integrity. |
 | 21 | CLI p50 under 2 s | `docs/benchmarks/README.md` 15 | p50 1,300 ms, p95 1,904 ms. | **PROVEN** | Local, warm cache. |
+
+## M1 evidence review
+
+| Claim | Verdict | Evidence and limits |
+|---|---|---|
+| 15 top-level CLI commands and 18 MCP tools | PROVEN | Counted the parser choices and the in-memory server inventory. The client protocol method `list_tools()` enumerates operations. The Ether operation for discovery is `search_tools`. |
+| S7 saves at least 80% of graph snapshot bytes | PROVEN for the synthetic fixture | [S7](../tests/benchmarks/test_s7_diff_payload.py) compares the same graph fields. The gate rejects a full snapshot and the historical regressions. It does not measure tokenizer output. |
+| Three-way token reduction on real actions | UNPROVEN | A read-only review of five local report databases found 14 Nmap and 21 Nuclei action rows. None retained both separate stdout and populated findings JSON. The [archived comparison](benchmarks/README.md#archived-action-payload-measurements) uses stored output and graph delta only. [#31](https://github.com/h45-labs/ether/issues/31) stays open. |
+| Latency, throughput, memory and import figures in the [benchmark tables](benchmarks/README.md) and graph scaling figures in the [roadmap](../ROADMAP.md) | UNPROVEN as current guarantees | Historical observations for the workloads shown. Thresholds are targets. Compare repeated runs under equivalent conditions before generalizing. |
+| Historical security case counts and field observations | UNPROVEN outside the recorded fixtures | The [security verification matrix](SECURITY.md#verification) defines the current controls. Independent containment review remains open. |
 
 ## CLI and MCP inventory
 

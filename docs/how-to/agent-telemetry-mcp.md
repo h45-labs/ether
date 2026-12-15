@@ -368,7 +368,7 @@ When running your agent harness in a container, expose Ether over Server-Sent Ev
 
 ```bash
 # In Ether container
-docker run -d --name ether-mcp -p 8000:8000 -v ~/.ether:/root/.ether ether:latest mcp --transport sse --port 8000
+docker run -d --name ether-mcp -p 8000:8000 -v ~/.ether:/home/ether/.ether ether:latest mcp --transport sse --port 8000
 ```
 
 Configure your agent client with the SSE URL: `http://localhost:8000/sse`.

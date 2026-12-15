@@ -1,10 +1,12 @@
 """Native Model Context Protocol (MCP) server implementation for Ether."""
 
+import glob
 import gzip
 import importlib
 import inspect
 import json
 import logging
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -658,6 +660,14 @@ def create_mcp_server(
         from ether.mcp.security import OperationType, require_operation
 
         require_operation(OperationType.TELEMETRY_READ)
+        if not action_id or not re.fullmatch(r"[A-Za-z0-9_-]+", action_id):
+            return _compact_json(
+                {
+                    "action_id": action_id,
+                    "message": "No log output recorded for this action.",
+                    "log": "",
+                }
+            )
         try:
             act_uuid = UUID(action_id)
         except Exception:
@@ -680,21 +690,25 @@ def create_mcp_server(
                 except Exception:
                     log_lines = []
 
-        if not log_lines:
+        if not log_lines and action_id:
             log_dir = Path(paths.get_default_logs_dir(data_dir))
             sessions_root = log_dir / "sessions"
-            short_id = action_id[:8]
+            short_id = glob.escape(action_id[:8])
+            escaped_action_id = glob.escape(action_id)
             candidates: List[Path] = []
             if sessions_root.is_dir():
+                resolved_root = sessions_root.resolve()
                 for pattern in (
                     f"**/*_{short_id}.log",
                     f"**/*_{short_id}.log.gz",
                     f"**/{short_id}.log",
                     f"**/{short_id}.log.gz",
-                    f"**/{action_id}.log",
-                    f"**/{action_id}.log.gz",
+                    f"**/{escaped_action_id}.log",
+                    f"**/{escaped_action_id}.log.gz",
                 ):
-                    candidates.extend(sorted(sessions_root.glob(pattern)))
+                    for match in sorted(sessions_root.glob(pattern)):
+                        if match.resolve().is_relative_to(resolved_root):
+                            candidates.append(match)
             for candidate in candidates:
                 try:
                     if candidate.suffix == ".gz":

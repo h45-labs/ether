@@ -44,13 +44,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install subfinder binary from official ProjectDiscovery release (multi-arch)
 ARG SUBFINDER_VERSION=2.6.6
+ARG SUBFINDER_SHA256_AMD64=6fda32fe1f5750e63fa07c112b1b615d033e425c6dc6659ed8ec61035eb8eba2
+ARG SUBFINDER_SHA256_ARM64=3e3a08f7656e57824d7efc93703249ec46bbf5e716b0f287ec8947fa3a2bc9eb
 RUN ARCH="$(dpkg --print-architecture)" && \
     case "${ARCH}" in \
-        amd64) SUBFINDER_ARCH="amd64" ;; \
-        arm64) SUBFINDER_ARCH="arm64" ;; \
+        amd64) SUBFINDER_ARCH="amd64"; SUBFINDER_SHA256="${SUBFINDER_SHA256_AMD64}" ;; \
+        arm64) SUBFINDER_ARCH="arm64"; SUBFINDER_SHA256="${SUBFINDER_SHA256_ARM64}" ;; \
         *) echo "Unsupported architecture for subfinder: ${ARCH}" && exit 1 ;; \
     esac && \
     curl -fsSL "https://github.com/projectdiscovery/subfinder/releases/download/v${SUBFINDER_VERSION}/subfinder_${SUBFINDER_VERSION}_linux_${SUBFINDER_ARCH}.zip" -o /tmp/subfinder.zip && \
+    echo "${SUBFINDER_SHA256}  /tmp/subfinder.zip" | sha256sum -c - && \
     unzip -q /tmp/subfinder.zip -d /tmp/subfinder_bin && \
     mv /tmp/subfinder_bin/subfinder /usr/local/bin/subfinder && \
     chmod +x /usr/local/bin/subfinder && \
@@ -58,13 +61,16 @@ RUN ARCH="$(dpkg --print-architecture)" && \
 
 # Install nuclei binary from official ProjectDiscovery release (multi-arch)
 ARG NUCLEI_VERSION=3.3.7
+ARG NUCLEI_SHA256_AMD64=725ef892fcffd1b03ad4f0874942fc4b623c0419b6b6c6c91fe4a5a65671f77c
+ARG NUCLEI_SHA256_ARM64=a07744736613c73fa2c3aef63e176941e3de95fa76feb4870551a1c444ce7704
 RUN ARCH="$(dpkg --print-architecture)" && \
     case "${ARCH}" in \
-        amd64) NUCLEI_ARCH="amd64" ;; \
-        arm64) NUCLEI_ARCH="arm64" ;; \
+        amd64) NUCLEI_ARCH="amd64"; NUCLEI_SHA256="${NUCLEI_SHA256_AMD64}" ;; \
+        arm64) NUCLEI_ARCH="arm64"; NUCLEI_SHA256="${NUCLEI_SHA256_ARM64}" ;; \
         *) echo "Unsupported architecture for nuclei: ${ARCH}" && exit 1 ;; \
     esac && \
     curl -fsSL "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_${NUCLEI_ARCH}.zip" -o /tmp/nuclei.zip && \
+    echo "${NUCLEI_SHA256}  /tmp/nuclei.zip" | sha256sum -c - && \
     unzip -q /tmp/nuclei.zip -d /tmp/nuclei_bin && \
     mv /tmp/nuclei_bin/nuclei /usr/local/bin/nuclei && \
     chmod +x /usr/local/bin/nuclei && \
@@ -77,16 +83,20 @@ RUN groupadd -g 1000 ether && \
     chmod 700 /home/ether/.ether && \
     chown -R ether:ether /home/ether
 
+COPY --from=ghcr.io/astral-sh/uv:0.10.2@sha256:94a23af2d50e97b87b522d3cea24aaf8a1faedec1344c952767434f69585cbf9 /uv /usr/local/bin/uv
+
 WORKDIR /app
 
-# Copy packaging manifests, source code, and bundled assets
-COPY pyproject.toml README.md ./
+# Copy packaging manifests, lockfile, source code, and bundled assets
+COPY pyproject.toml uv.lock README.md ./
 COPY src/ ./src/
 COPY tools/ ./tools/
 
-# Install ether package in container
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir .
+# Install locked Python dependencies from uv.lock with hash verification, then ether package
+RUN uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.lock.txt && \
+    pip install --no-cache-dir --require-hashes -r /tmp/requirements.lock.txt && \
+    pip install --no-cache-dir --no-deps . && \
+    rm -f /tmp/requirements.lock.txt
 
 # Create persistent storage directory for session graphs and telemetry logs
 VOLUME ["/home/ether/.ether"]
