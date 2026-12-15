@@ -260,10 +260,14 @@ class _RecordingSession:
 
 @pytest.mark.asyncio
 @pytest.mark.fast
-async def test_gateway_macro_authorization_and_dispatch_preservation():
+async def test_gateway_macro_authorization_and_dispatch_preservation(monkeypatch):
     """Authorized args remain intact through dispatch while SAFE policy validates expanded macros (#155)."""
     reg = ToolRegistry()
     reg.load_tools()
+    for name in ("subfinder", "nmap"):
+        tool = reg.get_tool(name)
+        if tool and tool.get("adapter") is not None:
+            monkeypatch.setattr(tool["adapter"], "validate_install", lambda: True)
     store = GraphStore(":memory:")
     await store.initialize()
     try:

@@ -497,6 +497,9 @@ async def test_sdk_and_service_error_contracts_pre_and_post_dispatch(monkeypatch
         data_dir=str(tmp_path / "sdk_errors"),
         policy=GatePolicy.SAFE,
     ) as sdk:
+        nmap_tool = sdk.registry.get_tool("nmap")
+        if nmap_tool and nmap_tool.get("adapter") is not None:
+            monkeypatch.setattr(nmap_tool["adapter"], "validate_install", lambda: True)
         # 1. Pre-dispatch AuthorizationRejected (unverified caller)
         forged = CallerIdentity.unverified("secret-actor", interface=InterfaceType.SDK)
         auth_err = await sdk.run("nmap", "192.0.2.1", caller=forged)
