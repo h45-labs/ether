@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import ipaddress
+import os
 import platform
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -44,11 +47,45 @@ class PrivilegeGovernor:
         cmd: Sequence[str],
         uds_path: Optional[Path] = None,
         use_netns: bool = False,
+        allowed_cidrs: Sequence[str] = (),
     ) -> List[str]:
-        """Wrap a scanner command in rootless netns / isolated worker invocation when available."""
+        """Wrap a scanner command in rootless netns / isolated worker invocation or fail closed when isolation is requested."""
         base_cmd = [str(c) for c in cmd]
+        if use_netns:
+            if uds_path is not None or platform.system() != "Linux":
+                raise PermissionError("Network isolation requires a local Linux worker")
+            tools = []
+            for name in ("unshare", "ip", "nft", "setpriv"):
+                path = shutil.which(name, path="/usr/sbin:/usr/bin:/sbin:/bin")
+                if not path:
+                    raise PermissionError(f"Missing isolation dependency: {name}")
+                tools.append(path)
+            rules = [
+                "add table inet ether_guard",
+                "add chain inet ether_guard output { type filter hook output priority 0; policy drop; }",
+            ]
+            for cidr in allowed_cidrs:
+                network = ipaddress.ip_network(cidr)
+                if "%" in str(network):
+                    raise ValueError("Network interface identifiers are unsupported")
+                family = "ip" if network.version == 4 else "ip6"
+                rules.append(f"add rule inet ether_guard output {family} daddr {network} accept")
+            rules.append("add rule inet ether_guard output counter reject")
+            return [
+                tools[0],
+                "--user",
+                "--map-root-user",
+                "--net",
+                "--",
+                sys.executable,
+                "-I",
+                "-S",
+                str(Path(__file__).with_name("_netns.py")),
+                os.readlink("/proc/self/ns/net"),
+                *tools[1:],
+                "\n".join(rules) + "\n",
+                *base_cmd,
+            ]
         if uds_path is not None:
             return ["ether-worker", "--socket", str(uds_path), "--", *base_cmd]
-        if use_netns and platform.system().lower() == "linux" and shutil.which("unshare"):
-            return ["unshare", "--user", "--net", "--map-root-user", *base_cmd]
         return base_cmd

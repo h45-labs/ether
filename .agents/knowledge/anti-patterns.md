@@ -42,3 +42,15 @@
 2. **NEVER Mutate Documentation in Automated `--check` Release Gates**:
    - *Failure Mode*: Verification scripts mutating files dirty the git working tree in CI preflight.
    - *Replacement*: Ensure `--check` verification modes in `scripts/generate_schema_registry.py` are strictly read-only.
+
+## Recovered verification lessons
+
+- Keep raw stdout and normalized findings as separate fixtures. Historical action logs and event rows alone cannot reproduce the two payloads for a fair size comparison.
+- Clear the process-wide binary lookup cache before and after overriding PATH in tests. A cached miss can hide a valid stub.
+- Preserve option/value boundaries when handling positional output paths. A leading hyphen alone cannot identify an option.
+- Check the installed MCP client model when testing server metadata. Attribute names vary between major versions.
+- Regenerate the release lockfile after changing the package version. Verify against the intended checkout with frozen mode disabled so UV_PROJECT and UV_FROZEN cannot hide stale data.
+- Use deterministic local resolver fixtures in preflight tests. Public DNS adds unrelated failures.
+- Decode each output stream incrementally and flush at EOF. A multibyte character can span reads. Verify split characters and failed sinks in `tests/unit/test_engine_executor.py`.
+
+- Test request validation and kernel enforcement independently. Require both an allowed and a denied destination in the private namespace.

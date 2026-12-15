@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- Nuclei retains diagnostic output for forensic logging by default and excludes generic WAF detection records from technology findings. HTTP(S) finding URLs use the graph's canonical endpoint format.
+
 ## [0.1.4] - 2026-11-27
 
 ### Hardened Core, Sandbox Integrity, Pre-Epoch 4 Gate & Adapter Seams (Epoch 3 Sections 5–9)

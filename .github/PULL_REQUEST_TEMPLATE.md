@@ -2,7 +2,9 @@
 
 <!-- Briefly describe the purpose of this PR and the architectural problem it addresses. -->
 
-Fixes # <!-- Issue number if applicable -->
+<!-- Use Fixes #N for a complete change or Refs #N for a partial change. Verify closure after integration into dev. -->
+
+Linked issue and remaining criteria:
 
 ---
 
@@ -35,9 +37,17 @@ Fixes # <!-- Issue number if applicable -->
 
 ## Pre-Merge Verification Checklist
 
+- [ ] For execution changes, link passing isolated allow and deny tests for each affected interface and the security suite. Record the tested SHA, commands and limitations. Keep sensitive details private. See [Wave 0.5](https://github.com/h45-labs/ether/issues/190).
+
 - [ ] Code formatted and linted cleanly: `ruff check .` and `ruff format --check .`.
 - [ ] Fast pre-flight invariants pass: `pytest -m tier0` (<2s).
 - [ ] Full regression suite executed and 100% passing: `bash scripts/verify.sh` (or `pytest tests/`).
 - [ ] If finding schemas in `src/ether/schemas/` were added or modified, schema documentation has been regenerated: `python3 scripts/generate_schema_registry.py --check`.
 - [ ] No decorative emojis in commit messages, documentation, or code.
 - [ ] Environment sanitization preserved: Subprocess environments pass through `sanitize_subprocess_env()`.
+
+## Test plan and closure evidence
+
+- Which acceptance criteria does this change cover?
+- Which fixture, commands and results demonstrate the fix and failure behavior?
+- Which documentation or knowledge changed, and what still needs verification after integration?

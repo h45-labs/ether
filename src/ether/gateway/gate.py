@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import json
+import re
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
@@ -43,6 +44,15 @@ def _strip_token_delimiters(token: str) -> str:
     return token.strip("\"'`()<>,;{}[]")
 
 
+def _destination_tokens(text: str) -> List[str]:
+    """Separate option values while keeping URL schemes and IPv6 literals intact."""
+    return (
+        re.sub(r"(?<!\S)(--?[^\s=:,]+):(?!//)", r"\1 ", text)
+        .translate(str.maketrans("=&;,", "    "))
+        .split()
+    )
+
+
 def is_blocked_destination(text: str, allow_loopback: bool = True) -> bool:
     """Check if a string contains known restricted destinations like cloud metadata or loopback,
     routing IP/hostname checks through ScopeValidator.
@@ -55,9 +65,7 @@ def is_blocked_destination(text: str, allow_loopback: bool = True) -> bool:
             return True
 
     # Tokenize input to detect embedded IP/host candidates via ScopeValidator
-    tokens = (
-        lower_text.replace("=", " ").replace("&", " ").replace(";", " ").replace(",", " ").split()
-    )
+    tokens = _destination_tokens(lower_text)
     metadata_scope = EngagementScope(allow_loopback=allow_loopback)
     for raw_tok in tokens:
         tok = _strip_token_delimiters(raw_tok)
@@ -255,7 +263,7 @@ class ActionGateway:
                 "ActionGateway requires a configured GraphStore to spawn an ExecutionSession."
             )
 
-        runner = command_runner or Executor()
+        runner = command_runner or Executor(store=self.store, settings=self.settings)
         data_dir = getattr(
             getattr(getattr(self.store, "_settings", None), "paths", None), "data_dir", None
         )
@@ -294,7 +302,7 @@ class ActionGateway:
             allow_metadata=True,
             allow_link_local=True,
         )
-        tokens = text_or_ip.replace("=", " ").replace("&", " ").replace(";", " ").split()
+        tokens = _destination_tokens(text_or_ip)
         for raw_tok in tokens:
             tok = _strip_token_delimiters(raw_tok)
             if not tok:
@@ -393,7 +401,7 @@ class ActionGateway:
                 )
             # Async DNS resolution check for hostname/URL tokens in flags under SAFE policy
             if flags_str:
-                for raw_tok in flags_str.replace("=", " ").split():
+                for raw_tok in _destination_tokens(flags_str):
                     tok = _strip_token_delimiters(raw_tok)
                     if not tok or tok.startswith("-"):
                         continue

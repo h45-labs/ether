@@ -1,11 +1,13 @@
 """Asynchronous tool execution engine."""
 
 import asyncio
+import codecs
 import logging
 import os
 import shlex
 import shutil
 from collections import deque
+from contextlib import suppress
 from typing import Any, AsyncIterator, Callable, Coroutine, Dict, Optional, Tuple
 
 from ether.common import strip_ansi
@@ -36,6 +38,7 @@ def sanitize_subprocess_env(env: Optional[Dict[str, str]] = None) -> Dict[str, s
         "PPLX_",
         "HUGGINGFACE_",
         "HF_",
+        "GITHUB_",
         "AWS_",
         "AZURE_",
         "GOOGLE_",
@@ -149,9 +152,18 @@ class Executor:
         self._tarpit_min_bps: float = float(getattr(exec_cfg, "tarpit_min_bps", 10.0))
         self._privilege_drop_caps: bool = bool(getattr(exec_cfg, "privilege_drop_caps", False))
         self._privilege_use_netns: bool = bool(getattr(exec_cfg, "privilege_use_netns", False))
+        self._netns_cidrs = tuple(getattr(exec_cfg, "privilege_netns_allowed_cidrs", ()))
         self._privilege_uds_path: Optional[str] = getattr(exec_cfg, "privilege_uds_path", None)
         self._active_processes: Dict[str, asyncio.subprocess.Process] = {}
         self._last_exit_codes: Dict[str, int] = {}
+
+    def check_isolation(self, adapter: ToolAdapter) -> None:
+        """In-process adapter overrides cannot execute inside a subprocess namespace."""
+        if (
+            self._privilege_use_netns
+            and type(adapter).execute_action is not ToolAdapter.execute_action
+        ):
+            raise PermissionError("Network isolation requires a subprocess-only adapter")
 
     def get_exit_code(self, task_id: str) -> Optional[int]:
         """Return the last recorded process exit code for a task ID, if available."""
@@ -240,6 +252,8 @@ class Executor:
         start_time = asyncio.get_event_loop().time()
         clean_env = sanitize_subprocess_env(env)
 
+        if self._privilege_use_netns and (use_shell or use_container):
+            raise PermissionError("This execution path cannot guarantee network isolation")
         if use_shell:
             default_shell = shell_path or shutil.which("bash") or os.environ.get("SHELL", "/bin/sh")
             flags_val = params.get("flags") if params else None
@@ -285,6 +299,7 @@ class Executor:
                     command,
                     uds_path=_Path(self._privilege_uds_path) if self._privilege_uds_path else None,
                     use_netns=self._privilege_use_netns,
+                    allowed_cidrs=self._netns_cidrs,
                 )
             process = await asyncio.create_subprocess_exec(
                 *exec_cmd,
@@ -304,14 +319,24 @@ class Executor:
         spooler = LogSpooler(log_file_path) if (log_file_path and not on_output) else None
         tarpit_guard = StreamTarpitGuard(window_seconds=15.0)
         tarpit_flag = [False]
+        stream_errors: list[Exception] = []
 
         async def _drain_stream(stream, callback, is_stdout=True):
             buffer = ""
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             try:
                 while True:
                     # 64KB read chunks for high-throughput stream draining without event loop starvation
                     chunk = await stream.read(65536)
+                    raw_text = decoder.decode(chunk, final=not chunk)
                     if not chunk:
+                        if raw_text:
+                            if spooler:
+                                spooler.write(raw_text)
+                            if callback:
+                                await callback(raw_text)
+                            if is_stdout:
+                                buffer += raw_text
                         # Process any remaining text in the buffer as a final line
                         if buffer and is_stdout:
                             final_line = buffer.split("\r")[-1].strip()
@@ -346,7 +371,9 @@ class Executor:
                                     process.kill()
                             break
 
-                    raw_text = chunk.decode(errors="replace")
+                    if not raw_text:
+                        await asyncio.sleep(self._loop_yield_sec)
+                        continue
                     if spooler:
                         spooler.write(raw_text)
 
@@ -385,7 +412,17 @@ class Executor:
                     # Explicitly yield control to the asyncio event loop in tight streaming loops
                     await asyncio.sleep(self._loop_yield_sec)
             except Exception as e:
-                logger.error(f"Error draining stream: {e}")
+                stream_errors.append(e)
+                # A failed sink leaves a writer blocked on a full pipe. Stop it and
+                # release buffered output without re-entering the failed callback.
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                with suppress(OSError):
+                    while True:
+                        if not await stream.read(65536):
+                            break
+                        await asyncio.sleep(0)
 
         # Start drain tasks
         stdout_task = asyncio.create_task(_drain_stream(process.stdout, on_output, is_stdout=True))
@@ -480,6 +517,9 @@ class Executor:
 
         if tracking_id and process.returncode is not None:
             self._last_exit_codes[tracking_id] = process.returncode
+
+        if stream_errors:
+            raise stream_errors[0]
 
         if process.returncode is not None and process.returncode != 0:
             logger.error(f"Command failed with exit code {process.returncode}")

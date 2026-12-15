@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Optional
 
-from ether.common.scope import EngagementScope
+from ether.common.exceptions import PolicyViolationError
+from ether.common.scope import EngagementScope, ScopeValidator
 
 
 @dataclass
@@ -27,3 +28,17 @@ class ExecutionContext:
         """Stream raw wire or process output text to disk spooler and listeners."""
         if self.spool_fn is not None:
             await self.spool_fn(line, is_error)
+
+
+async def checked_address(host: str, context: ExecutionContext) -> str:
+    """Only hand a validated numeric address to the socket layer."""
+    verdict = await ScopeValidator.check_destination(
+        host,
+        scope=getattr(context, "scope", None),
+        policy_is_unrestricted=getattr(context, "policy", "safe") == "unrestricted",
+        pin=True,
+    )
+    address = verdict.normalized_target
+    if not verdict.allowed or not address or ScopeValidator.parse_ip(address) is None:
+        raise PolicyViolationError(f"Destination denied by scope policy ({verdict.reason}).")
+    return address

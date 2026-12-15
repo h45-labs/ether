@@ -6,9 +6,8 @@ import ssl
 import urllib.parse
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from ether.common.context import ExecutionContext
+from ether.common.context import ExecutionContext, checked_address
 from ether.common.exceptions import PolicyViolationError
-from ether.common.scope import ScopeValidator
 from ether.registry.adapter import ToolAdapter
 from ether.schemas.base import BaseFinding
 from ether.schemas.network import TLSCertificate, TLSCipherSuite
@@ -111,23 +110,20 @@ class TlsProbeAdapter(ToolAdapter):
         """Perform zero-fork TLS handshake against target and yield certificate and cipher findings."""
         host, port = self._resolve_target_host_port(target, params)
 
-        policy_str = str(getattr(context, "policy", "safe")).lower()
-        is_unrestricted = "unrestricted" in policy_str
-        verdict = await ScopeValidator.check_destination(
-            host, policy_is_unrestricted=is_unrestricted
-        )
-        if not verdict.allowed:
-            raise PolicyViolationError(
-                f"Target '{host}' blocked by SSRF policy ({verdict.reason})."
-            )
-
+        address = await checked_address(host, context)
+        verify_tls = params.get("verify_tls", True)
+        if not isinstance(verify_tls, bool):
+            raise PolicyViolationError("verify_tls must be a boolean")
         ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
+        if not verify_tls:
+            # Certificate inspection only. No application data or credentials.
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+            await context.spool_line("Inspecting an unverified peer certificate")
 
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=ssl_ctx),
+                asyncio.open_connection(address, port, ssl=ssl_ctx, server_hostname=host),
                 timeout=params.get("timeout", 5.0),
             )
         except Exception as e:

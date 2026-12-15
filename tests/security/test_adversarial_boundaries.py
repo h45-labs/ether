@@ -269,10 +269,10 @@ async def test_pinned_transport_blocks_rebinding_to_imds(monkeypatch):
     """PinnedTransport blocks connections when DNS resolves to cloud metadata or loopback."""
     import socket
 
-    async def _rebinding_getaddrinfo(self, host, port, *args, **kwargs):
+    async def _rebinding_getaddrinfo(host, port, *args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))]
 
-    monkeypatch.setattr(asyncio.AbstractEventLoop, "getaddrinfo", _rebinding_getaddrinfo)
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", _rebinding_getaddrinfo)
     scope = EngagementScope(allow_loopback=False)
     async with PinnedTransport.create_client(scope=scope) as client:
         with pytest.raises(SSRFPinnedError):

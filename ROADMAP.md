@@ -1,24 +1,23 @@
 # Ether Roadmap
 
-> **Last updated:** 2026-11-30 · **Current milestone:** M1 · **Review cadence:** weekly
+> **Last updated:** 2026-12-15 · **Current milestone:** M1 · **Review cadence:** weekly
 > **Vision:** [The Substrate Beneath Security Tools](docs/blog/the-substrate.md)
 > **Claims:** [docs/claims.md](docs/claims.md) · **Archive:** [docs/archive/roadmap-2026-11.md](docs/archive/roadmap-2026-11.md)
 
-This document is strategy, not a task list. It defines the milestone order and
-the measurable exit criteria for each milestone. Implementation work lives in
-GitHub Issues: each milestone has one top-level epic with an ordered task list.
+[Start at #133](https://github.com/h45-labs/ether/issues/133) for assignments, dependencies and clusters. This roadmap defines outcomes and evidence for completion. Read the [accepted decisions](docs/planning-decisions.md) and [delivery ADR](docs/adr/0022-issue-driven-delivery.md) for rationale. The [engineering health track](https://github.com/h45-labs/ether/issues/135) handles ongoing maintenance. [Recovery](https://github.com/h45-labs/ether/issues/136) blocks only overlapping changes.
 
 | Milestone | Epic | Status |
 |---|---|---|
-| M1 Truth | [#24](https://github.com/h45sh/ether/issues/24) | Active |
-| M2 Scale | [#25](https://github.com/h45sh/ether/issues/25) | Next |
-| M3 Signal | [#26](https://github.com/h45sh/ether/issues/26) | Planned |
-| M4 Boundary | [#27](https://github.com/h45sh/ether/issues/27) | Planned |
-| M5 Interactive | [#28](https://github.com/h45sh/ether/issues/28) | Planned |
-| M6 Mesh | [#29](https://github.com/h45sh/ether/issues/29) | Unscheduled |
+| M1 Truth | [#24](https://github.com/h45-labs/ether/issues/24) | Active |
+| M1.5 Execution Contracts | [#134](https://github.com/h45-labs/ether/issues/134) | Parallel with M2 after prerequisites |
+| M2 Scale | [#25](https://github.com/h45-labs/ether/issues/25) | Parallel with M1.5 |
+| M3 Signal | [#26](https://github.com/h45-labs/ether/issues/26) | Planned |
+| M4 Boundary | [#27](https://github.com/h45-labs/ether/issues/27) | Planned |
+| M5 Interactive | [#28](https://github.com/h45-labs/ether/issues/28) | Planned |
+| M6 Mesh | [#29](https://github.com/h45-labs/ether/issues/29) | Unscheduled |
 
 Unscheduled work mined from the archived roadmap lives in the
-[backlog epic #64](https://github.com/h45sh/ether/issues/64). It is not ordered
+[backlog epic #64](https://github.com/h45-labs/ether/issues/64). It is not ordered
 and has no milestone until it is scheduled.
 
 ---
@@ -30,7 +29,7 @@ for security tooling. It spawns tools as pure argument vectors, normalizes their
 output into typed findings, indexes them by SHA-256 Primary Identity Keys, and
 exposes the result over CLI, Python SDK, and MCP. It contains no UI.
 
-## Current state
+## Historical baseline
 
 Measured **2026-11-29** on `dev@f48aa87`. Reproduce with
 `scripts/bench_graph_scale.py`.
@@ -43,7 +42,7 @@ Measured **2026-11-29** on `dev@f48aa87`. Reproduce with
 | Graph @ 1k nodes | +9.8 MB RSS, load 13 ms, diff 41 ms, snapshot 574 ms | OK |
 | Graph @ 10k nodes | +52.0 MB RSS, load 139 ms, diff 425 ms, snapshot 17.4 s | Snapshot is O(N²) |
 | Graph @ 50k nodes | Did not finish in 180 s | Unusable |
-| Token reduction | 0.0% measured (36 B raw vs 1,877 B diff) | Unproven |
+| Historical payload comparison | 36 B raw vs 1,877 B diff | No token savings established |
 
 The graph numbers are the load-bearing fact in this roadmap. At 10k nodes the
 engine already spends 52 MB to answer a query and 17 seconds to produce a
@@ -64,7 +63,17 @@ snapshot; at 50k it does not complete. Until that changes, "data-intensive" and
 - The wheel installs beside a conflicting `tools` package.
 - The runtime in `src/ether` is independent of host applications.
 
-**Track:** [#24](https://github.com/h45sh/ether/issues/24)
+**Track:** [#24](https://github.com/h45-labs/ether/issues/24)
+
+## M1.5 — Execution Contracts
+
+**Goal** — A request has an attributable caller, predictable outcomes and a discoverable registered interface. [Epic #134](https://github.com/h45-labs/ether/issues/134) owns the work.
+
+**Stage A** covers trusted identity, bounded termination, authorization and exact argument boundaries. A denied request cannot launch. A completed request reports execution, capture, interpretation and persistence separately.
+
+**Stage B** covers registered shorthand, explicit collision handling, side-effect-free help and preview, structured errors and cross-interface verification. Update repository consumers with breaking changes. Preserve evidence, deterministic identity and frozen contracts. General process execution stays deferred.
+
+M2 can proceed alongside this work. M3 can start on available capabilities. Existing security defects take priority independently of the M4 schedule.
 
 ## M2 — Scale
 
@@ -76,42 +85,43 @@ complete.
 - p95 query < 100 ms, diff < 250 ms, snapshot < 1 s at 100k nodes.
 - Ingest >= 2k/s and RSS delta < 50 MB at 100k nodes.
 - No full-session loads remain in hot paths.
-- Replay reconstructs state bit-for-bit.
+- Replay reproduces byte-identical canonical logical state, independent of SQLite file layout.
 - 10 concurrent sessions show no leakage.
 
-**Track:** [#25](https://github.com/h45sh/ether/issues/25)
+**Track:** [#25](https://github.com/h45-labs/ether/issues/25)
 
 ## M3 — Signal
 
 **Goal:** agent diffs are measurably smaller than raw output.
-**Why now:** the diff is the product; today it is a full payload and the
-measured reduction is 0%.
+**Why now** — The historical baseline did not establish savings. Measure serialized bytes and tokens separately, including follow-up calls. Preserve correctness and attribution.
 
 **Exit criteria:**
 - >= 60% measured reduction on `nmap -sV`.
 - <= 8 KB for a 1k-finding session.
-- MCP annotations on 18/18 tools.
+- MCP annotations cover every registered operation (18 at baseline).
 - No bare exceptions over MCP.
 - The agent eval blocks regressions.
 
-**Track:** [#26](https://github.com/h45sh/ether/issues/26)
+**Track:** [#26](https://github.com/h45-labs/ether/issues/26)
 
 ## M4 — Boundary
 
-**Goal:** `SAFE` is a boundary, not a guardrail.
+**Goal** — Demonstrate containment independently of input validation. Current `SAFE` checks alone do not establish isolation.
+
+The accepted design uses `restricted` for default validation, `operator` for explicitly authorized local use and `isolated` only with independently verified containment. These are planned names. Until verified, required isolation must fail closed. Address authorization and transport defects immediately.
 **Why now:** argv inspection cannot stop DNS rebinding, redirects, proxies, or
 tool-internal resolution.
 
 **Exit criteria:**
 - Egress is blocked without an explicit allow.
 - Quota exhaustion is contained.
-- A missing binary degrades to a container.
+- A missing dependency uses an authorized, pinned fallback or fails closed.
 - 0 cross-tenant leaks in the escape suite.
 
 **Security note:** this milestone describes controls only. Exploit reproduction
 and bypass details belong in a private security advisory, not public issues.
 
-**Track:** [#27](https://github.com/h45sh/ether/issues/27)
+**Track:** [#27](https://github.com/h45-labs/ether/issues/27)
 
 ## M5 — Interactive
 
@@ -122,7 +132,7 @@ and bypass details belong in a private security advisory, not public issues.
 - `.cast` replay is deterministic.
 - `kill -9` mid-write recovers via WAL replay.
 
-**Track:** [#28](https://github.com/h45sh/ether/issues/28)
+**Track:** [#28](https://github.com/h45-labs/ether/issues/28)
 
 ## M6 — Mesh
 
@@ -131,9 +141,17 @@ and bypass details belong in a private security advisory, not public issues.
 **Exit criteria:**
 - An ADR is accepted before any M6 work starts.
 
-**Track:** [#29](https://github.com/h45sh/ether/issues/29)
+**Track:** [#29](https://github.com/h45-labs/ether/issues/29)
 
 ---
+
+## Delivery and verification
+
+W0 reconciles existing work. [Wave 0.5](https://github.com/h45-labs/ether/issues/190) prioritizes security stabilization across milestones. Start defensive regression coverage and urgent defect reviews in parallel. Enforce the prerequisites of each affected capability before expanding execution. Independent documentation, graph and measurement work can continue. M4 retains ownership of containment evidence.
+
+W1 establishes truth and release integrity. W2–3 cover execution correctness, graph foundations, interfaces and evidence. W4 measures agent outcomes. W5 verifies containment. W6 covers interactive supervision after the lifecycle and containment gates. Native blockers take precedence over waves.
+
+Review [M1](https://github.com/h45-labs/ether/issues/184), [M1.5](https://github.com/h45-labs/ether/issues/185), [M2](https://github.com/h45-labs/ether/issues/186), [M3](https://github.com/h45-labs/ether/issues/187), [M4](https://github.com/h45-labs/ether/issues/188) and [M5](https://github.com/h45-labs/ether/issues/189) against integrated evidence. Record a verdict per outcome and disposition for outstanding work. A target becomes an enforced gate only after its methodology, variance and negative controls are established.
 
 ## Non-goals
 
@@ -157,13 +175,12 @@ and bypass details belong in a private security advisory, not public issues.
 ## Claims
 
 Every public number lives in [`docs/claims.md`](docs/claims.md). Open items:
-token reduction (unproven; M3), `SAFE` containment (overclaim; M4), CLI/MCP
-parity (unverified), and the retired vector-latency and coverage claims.
+token reduction (unproven; M3), `SAFE` containment (overclaim; M4), documented CLI/MCP
+differences (#58), and the retired vector-latency and coverage claims.
 
 ## Decisions
 
-ADRs 0001–0020 are accepted. Superseded decisions are marked in their ADR. New
-ADRs are written when a milestone starts, not before.
+ADR 0022 records the active delivery workflow. Mark superseded decisions in their ADR. Record new architecture decisions when the corresponding milestone starts.
 
 ## Archive
 

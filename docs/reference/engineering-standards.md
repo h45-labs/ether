@@ -69,3 +69,4 @@ These standards are mechanically enforced via automated linting, property-based 
   2. `pytest -m tier0` (Invariants and property tests in <2 seconds).
   3. `pytest -m fast` (Fast unit tests in <5 seconds).
   4. `pytest -m fuzz` (Universal adapter fuzzing suite).
+- **CI Test Selection:** The test job runs `tests/unit`, `tests/integration`, and `tests/security` together. Run `pytest tests/security` to check the security boundary suite locally.

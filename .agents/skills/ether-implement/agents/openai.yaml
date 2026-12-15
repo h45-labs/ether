@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ether Issue Implementation"
+  short_description: "Implement and verify an Ether issue from GitHub"
+  default_prompt: "Use $ether-implement to implement the specified Ether issue and verify its acceptance criteria."

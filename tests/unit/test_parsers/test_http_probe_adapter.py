@@ -1,12 +1,15 @@
 """Unit tests for the http_probe native adapter and SSRF defense."""
 
+import json
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+import pytest_asyncio
 
 from ether.common.context import ExecutionContext
 from ether.common.exceptions import PolicyViolationError
+from ether.graph.store import GraphStore
 from ether.schemas.web import WebEndpoint
 from tools.http_probe.adapter import HTTPProbeAdapter
 
@@ -14,6 +17,16 @@ from tools.http_probe.adapter import HTTPProbeAdapter
 @pytest.fixture
 def adapter():
     return HTTPProbeAdapter()
+
+
+@pytest_asyncio.fixture
+async def graph_store():
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        yield store
+    finally:
+        await store.close()
 
 
 def test_http_probe_tier(adapter):
@@ -238,7 +251,7 @@ async def test_http_probe_redirect_to_metadata_blocked(adapter):
         return httpx.Response(200, text="metadata leaked", request=request)
 
     mock_transport = httpx.MockTransport(mock_handler)
-    with patch("httpx.AsyncHTTPTransport", return_value=mock_transport):
+    with patch("ether.common.transport._PinnedPoolTransport", return_value=mock_transport):
         with pytest.raises(PolicyViolationError, match="blocked by SSRF policy"):
             async for _ in adapter.execute_action(target, {}, ctx):
                 pass
@@ -269,7 +282,7 @@ async def test_http_probe_redirect_to_loopback_blocked(adapter):
         return httpx.Response(200, text="internal ok", request=request)
 
     mock_transport = httpx.MockTransport(mock_handler)
-    with patch("httpx.AsyncHTTPTransport", return_value=mock_transport):
+    with patch("ether.common.transport._PinnedPoolTransport", return_value=mock_transport):
         with pytest.raises(PolicyViolationError, match="blocked by SSRF policy"):
             async for _ in adapter.execute_action(target, {}, ctx):
                 pass
@@ -308,8 +321,65 @@ async def test_http_probe_redirect_allowed_unrestricted(adapter):
         )
 
     mock_transport = httpx.MockTransport(mock_handler)
-    with patch("httpx.AsyncHTTPTransport", return_value=mock_transport):
+    with patch("ether.common.transport._PinnedPoolTransport", return_value=mock_transport):
         findings = [f async for f in adapter.execute_action(target, {}, ctx)]
 
     assert len(findings) > 0
     assert any(f.schema_type == "web.endpoint" for f in findings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial_scheme", "response_scheme", "verify_tls", "expected_tls"),
+    [
+        ("http", "http", True, False),
+        ("http", "https", True, False),
+        ("https", "http", True, False),
+        ("https", "https", True, True),
+        ("https", "https", False, False),
+    ],
+)
+async def test_http_probe_graph_metadata_and_diagnostic_lines(
+    adapter, graph_store, initial_scheme, response_scheme, verify_tls, expected_tls
+):
+    """Persist response metadata and preserve line boundaries in the CLI diagnostic stream."""
+    workspace_id = await graph_store.create_workspace("HTTP telemetry")
+    session_id = await graph_store.create_session(workspace_id, "Response")
+    spool = AsyncMock()
+    context = ExecutionContext(
+        action_id="test-http-telemetry",
+        session_id=session_id,
+        policy="unrestricted",
+        spool_fn=spool,
+    )
+    url = f"{initial_scheme}://192.0.2.10/"
+    target = WebEndpoint.create(url=url, host_ip="192.0.2.10")
+    page = httpx.Response(
+        200,
+        headers={"X-Frame-Options": "DENY", "Set-Cookie": "session=fixture"},
+        text="<title>Status</title>",
+        request=httpx.Request("GET", f"{response_scheme}://192.0.2.10/"),
+    )
+    favicon = httpx.Response(200, content=b"fixture-icon")
+
+    with patch("httpx.AsyncClient.get", side_effect=[page, favicon]):
+        findings = [
+            finding
+            async for finding in adapter.execute_action(
+                target, {"verify_tls": verify_tls, "tls_fingerprint": "fixture"}, context
+            )
+        ]
+
+    await graph_store.upsert_findings_batch(session_id, findings)
+    nodes = await graph_store.query("web.endpoint", session_id=session_id)
+    (node,) = nodes
+    data = json.loads(node["data_json"])
+    assert data["headers"]["x-frame-options"] == "DENY"
+    assert data["headers"]["set-cookie"] == "[REDACTED]"
+    assert data["tls_verified"] is expected_tls
+
+    lines = "".join(call.args[0] for call in spool.await_args_list).splitlines()
+    status_index = lines.index(f"[+] HTTP 200 OK - {url}")
+    assert lines[status_index + 1] == "    x-frame-options: DENY"
+    assert "[+] Page Title: Status" in lines
+    assert any(line.startswith("[+] Favicon Hash (SHA-256): ") for line in lines)

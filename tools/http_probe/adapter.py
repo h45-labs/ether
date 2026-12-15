@@ -2,7 +2,6 @@
 
 import asyncio
 import re
-import ssl
 import urllib.parse
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -10,6 +9,7 @@ from ether.common import sanitize_untrusted_output
 from ether.common.context import ExecutionContext
 from ether.common.exceptions import PolicyViolationError
 from ether.common.scope import ScopeValidator
+from ether.common.secure_memory import sanitize_text_secrets
 from ether.registry.adapter import ToolAdapter
 from ether.schemas.base import BaseFinding
 from ether.schemas.network import NetworkHost, NetworkService, TLSCertificate
@@ -48,7 +48,6 @@ class HTTPProbeAdapter(ToolAdapter):
         context: ExecutionContext,
     ) -> AsyncIterator[BaseFinding]:
         """Execute in-process HTTP probe with pre-connect SSRF defense."""
-        import httpx
 
         # 1. Determine target URL
         url: Optional[str] = None
@@ -94,8 +93,7 @@ class HTTPProbeAdapter(ToolAdapter):
             url = f"http://{url}"
 
         # 2. SSRF & Scope Pre-Connect Defense (governed strictly by context.policy)
-        policy_str = str(getattr(context, "policy", "safe")).lower()
-        is_unrestricted = "unrestricted" in policy_str
+        is_unrestricted = getattr(context, "policy", "safe") == "unrestricted"
         verdict = await ScopeValidator.check_destination(
             url,
             scope=context.scope,
@@ -119,36 +117,8 @@ class HTTPProbeAdapter(ToolAdapter):
             await context.spool_line(f"[!] Policy Violation: {msg}", is_error=True)
             raise PolicyViolationError(msg)
 
-        verify_tls = (
-            False
-            if (explicit_insecure and is_unrestricted)
-            else bool(params.get("verify_tls", True))
-        )
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        if not verify_tls:
-            ssl_ctx.check_hostname = False
-            ssl_ctx.verify_mode = ssl.CERT_NONE
-
-        # Define a response hook to re-validate any redirect location against the SSRF policy
-        async def _redirect_hook(response: httpx.Response) -> None:
-            if response.is_redirect:
-                location = response.headers.get("Location")
-                if location:
-                    redirect_url = urllib.parse.urljoin(str(response.request.url), location)
-                    redirect_verdict = await ScopeValidator.check_destination(
-                        redirect_url,
-                        scope=context.scope,
-                        policy_is_unrestricted=is_unrestricted,
-                    )
-                    if not redirect_verdict.allowed:
-                        msg = f"Redirect target '{redirect_url}' blocked by SSRF policy ({redirect_verdict.reason})."
-                        await context.spool_line(
-                            f"[!] SSRF Redirect Defense Triggered: {msg}", is_error=True
-                        )
-                        raise PolicyViolationError(msg)
-
-        await context.spool_line(f"[*] Probing {url} (timeout={timeout_sec}s)...")
+        verify_tls = not explicit_insecure
+        await context.spool_line(f"[*] Probing {url} (timeout={timeout_sec}s)...\n")
 
         parsed_url = urllib.parse.urlparse(url)
         hostname = parsed_url.hostname or ""
@@ -159,40 +129,7 @@ class HTTPProbeAdapter(ToolAdapter):
         if not is_unrestricted:
             host_ip = host_ip or connect_host
 
-        # Pre-resolve host IP if not already set
-        if not host_ip:
-            import socket
-
-            try:
-                addrs = socket.getaddrinfo(hostname, port)
-                if addrs:
-                    host_ip = addrs[0][4][0]
-            except Exception:
-                pass
-
-        # 4. Extract TLS certificate fingerprint if HTTPS
-        tls_fingerprint: Optional[str] = params.get("tls_cert_sha256") or params.get(
-            "tls_fingerprint"
-        )
-        if not tls_fingerprint and scheme == "https":
-            import hashlib
-            import socket
-
-            try:
-                with socket.create_connection(
-                    (connect_host, port), timeout=min(timeout_sec, 5.0)
-                ) as sock:
-                    with ssl_ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
-                        cert_der = ssock.getpeercert(binary_form=True)
-                        if cert_der:
-                            tls_fingerprint = hashlib.sha256(cert_der).hexdigest()
-                            await context.spool_line(
-                                f"[+] TLS Certificate SHA-256: {tls_fingerprint}"
-                            )
-            except Exception as ssl_err:
-                await context.spool_line(
-                    f"[-] Could not retrieve TLS certificate directly: {ssl_err}"
-                )
+        tls_fingerprint = params.get("tls_cert_sha256") or params.get("tls_fingerprint")
 
         client_cm = (
             PinnedTransport.create_client(
@@ -225,8 +162,24 @@ class HTTPProbeAdapter(ToolAdapter):
                 )
                 return
 
+            # Attribute only the original peer, never the final redirect's certificate.
+            original = response.history[0] if response.history else response
+            if scheme == "https" and not tls_fingerprint:
+                import hashlib
+
+                stream = original.extensions.get("network_stream")
+                peer = stream.get_extra_info("ssl_object") if stream else None
+                der = peer.getpeercert(binary_form=True) if peer else None
+                if isinstance(der, bytes) and der:
+                    tls_fingerprint = hashlib.sha256(der).hexdigest()
+
             status = response.status_code
-            headers = dict(response.headers)
+            headers = {
+                name: "[REDACTED]"
+                if name in {"authorization", "proxy-authorization", "cookie", "set-cookie"}
+                else sanitize_text_secrets(value)
+                for name, value in response.headers.items()
+            }
             server = headers.get("server", "").strip()
             x_powered = headers.get("x-powered-by", "").strip()
             body_preview = (
@@ -239,9 +192,9 @@ class HTTPProbeAdapter(ToolAdapter):
             else:
                 redirect_location = None
 
-            await context.spool_line(f"[+] HTTP {status} {response.reason_phrase} - {url}")
+            await context.spool_line(f"[+] HTTP {status} {response.reason_phrase} - {url}\n")
             for h_name, h_val in headers.items():
-                await context.spool_line(f"    {h_name}: {h_val}")
+                await context.spool_line(f"    {h_name}: {h_val}\n")
 
             # Extract <title>
             title: Optional[str] = None
@@ -250,7 +203,7 @@ class HTTPProbeAdapter(ToolAdapter):
             )
             if title_match:
                 title = title_match.group(1).strip()
-                await context.spool_line(f"[+] Page Title: {title}")
+                await context.spool_line(f"[+] Page Title: {title}\n")
 
             # 5. Extract Favicon hash
             favicon_hash: Optional[str] = params.get("favicon_hash")
@@ -262,7 +215,7 @@ class HTTPProbeAdapter(ToolAdapter):
                     fav_resp = await client.get(favicon_url)
                     if fav_resp.status_code == 200 and fav_resp.content:
                         favicon_hash = hashlib.sha256(fav_resp.content).hexdigest()
-                        await context.spool_line(f"[+] Favicon Hash (SHA-256): {favicon_hash}")
+                        await context.spool_line(f"[+] Favicon Hash (SHA-256): {favicon_hash}\n")
                 except Exception:
                     pass
 
@@ -304,7 +257,8 @@ class HTTPProbeAdapter(ToolAdapter):
                 anchor_hash=endpoint_anchor,
                 body_preview=body_preview,
                 redirect_location=redirect_location,
-                tls_verified=verify_tls,
+                headers=headers,
+                tls_verified=verify_tls and scheme == "https" and response.url.scheme == "https",
             )
             yield endpoint
 

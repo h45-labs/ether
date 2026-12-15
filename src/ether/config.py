@@ -114,7 +114,11 @@ class ExecutionSettings(BaseModel):
     )
     privilege_use_netns: bool = Field(
         default=False,
-        description="Wrap scanner subprocesses in rootless unshare network namespaces when supported.",
+        description="Require a Linux network namespace with default-deny nftables for subprocesses.",
+    )
+    privilege_netns_allowed_cidrs: List[str] = Field(
+        default_factory=list,
+        description="Explicit destination networks inside the private namespace. No external routes.",
     )
     privilege_uds_path: Optional[str] = Field(
         default=None,

@@ -10,6 +10,8 @@ Our documentation strictly follows the **[Diátaxis Framework](https://diataxis.
 
 ---
 
+For engineering work, use the [issue index](https://github.com/h45-labs/ether/issues/133), [decision map](planning-decisions.md) and [contributor workflow](CONTRIBUTING.md#pick-up-an-issue).
+
 ## Find Documentation by Your Goal
 
 Select your persona or operational goal to jump directly to the relevant guides:
@@ -20,18 +22,18 @@ Select your persona or operational goal to jump directly to the relevant guides:
 * **Understand Graph Deltas:** [Architecture Deep Dive](explanation/architecture.md) — Learn how set-theoretic deltas return only what changed.
 
 ### I am a Security Operator or Red-Teamer (CLI & Unrestricted Policy)
-* **Master the CLI:** [Headless CLI Operations Manual](how-to/cli-usage.md) — Full reference for all 11 subcommands (`doctor`, `tool`, `run`, `session`, `graph`, `telemetry`, `logs`, `mcp`, `pipeline`, `drift`, `config`).
+* **Master the CLI:** [Headless CLI Operations Manual](how-to/cli-usage.md) — Full reference for all 15 subcommands (`doctor`, `tool`, `run`, `session`, `graph`, `telemetry`, `logs`, `mcp`, `pipeline`, `drift`, `config`, `status`, `ps`, `kill`, `report`).
 * **Unconstrained Execution:** Learn how to unlock raw, unconstrained execution using `--policy unrestricted` in [GatePolicy Reference](reference/engineering-standards.md).
-* **Forensic Archiving:** Export and import encrypted session databases using AES-256-GCM in [CLI Operations Guide](how-to/cli-usage.md#7-exporting--importing-investigation-archives).
+* **Forensic Archiving:** Export and import encrypted session databases using AES-256-GCM in [CLI Operations Guide](how-to/cli-usage.md).
 
 ### I am a Python Developer or Tool Author (SDK & Adapters)
-* **Start with DevKit:** [Ether DevKit](https://github.com/h45sh/ether-devkit) — Official developer CLI and agent skill for authoring, scaffolding, and validating adapters.
+* **Start with DevKit:** [Ether DevKit](https://github.com/h45-labs/ether-devkit) — Official developer CLI and agent skill for authoring, scaffolding, and validating adapters.
 * **Programmatic Quickstart:** Embed Ether into Python apps via [Quickstart Tutorial](tutorials/quickstart.md#step-8-taking-it-programmatic-python-sdk).
 * **Write Custom Adapters:** [Authoring Pluggable Tool Adapters](how-to/author-adapters.md) — Create Tier A in-process async coroutines or Tier B subprocess parsers.
 * **Inspect Finding Schemas:** [Schema Registry Catalog](reference/schema-registry.md) — Specifications for all 25 normalized Pydantic finding models.
 
 ### I am a DevOps or Platform Engineer (Docker & CI/CD)
-* **Container Workflows:** Run Ether via multi-arch container images in the [README Quickstart](../README.md#method-4-docker-container-for-containerized--cloud-workflows).
+* **Container Workflows:** Run Ether via multi-arch container images in the [User Manual](USER_MANUAL.md).
 * **Automated CI Security Gates:** Integrate automated regression scanning with `ether run` into your CI pipelines.
 * **Performance Benchmarks:** Inspect verified throughput, query latency, and memory ceilings in [Mechanical Performance Benchmarks](benchmarks/README.md).
 
@@ -79,7 +81,7 @@ Select your persona or operational goal to jump directly to the relevant guides:
 * **[Quickstart Tutorial](tutorials/quickstart.md)**: A 10-minute hands-on lesson guiding you through diagnostics, session creation, supervised scanning, semantic vector search, AI telemetry deltas, and encrypted forensic export.
 
 ### 2. How-To Guides (Problem-Solving)
-* **[Headless CLI Operations Manual](how-to/cli-usage.md)**: Authoritative operational manual for all 11 subcommands, global flags, and error handling.
+* **[Headless CLI Operations Manual](how-to/cli-usage.md)**: Authoritative operational manual for all 15 subcommands, global flags, and error handling.
 * **[Agent Telemetry & MCP Integration](how-to/agent-telemetry-mcp.md)**: Step-by-step setup for Claude Desktop, Cursor, and custom agent swarms with graph deltas and finding RAG.
 * **[Authoring Pluggable Tool Adapters](how-to/author-adapters.md)**: Complete guide to implementing Tier A in-process async coroutines and Tier B subprocess tool adapters with `manifest.toml`.
 * **[Contributing Guidelines](CONTRIBUTING.md)**: Developer setup, code standards, PR checklists, and mechanical quality gates.

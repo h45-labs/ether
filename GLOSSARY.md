@@ -5,7 +5,7 @@ Headless, reactive process supervision, AST validation, and deterministic graph 
 ## Core Domain Concepts
 
 **Finding**:
-A normalized, structured domain entity (host, service, vulnerability, credential) discovered by a security tool during execution.
+A normalized assertion about an entity, derived from one or more **Observations**.
 _Avoid_: Scan result, raw output, log entry, match
 
 **Primary Identity Key (PIK)**:
@@ -35,7 +35,7 @@ An isolated, headless asynchronous runtime context supervising child process lif
 _Avoid_: Terminal session, workspace run, shell job, task
 
 **Action Gateway**:
-The authoritative perimeter security boundary that validates targets, enforces CIDR scope containment, and blocks metadata/SSRF destinations prior to process launch.
+The decision point that checks a requested operation against its **Gate Policy** and **Engagement Scope** before launch.
 _Avoid_: Firewall, router, proxy, permission checker
 
 **Gate Policy**:
@@ -49,6 +49,46 @@ _Avoid_: Pre-flight hook, check runner, sanitizer
 **Tool Adapter**:
 A self-contained module encapsulating CLI argument formulation, binary discovery, and stream parsing into normalized finding schemas.
 _Avoid_: Tool wrapper, parser plugin, driver
+
+## Evidence and authority
+
+These terms include accepted design vocabulary. See [the decision map](docs/planning-decisions.md) for delivery scope.
+
+**Principal**:
+The person, agent, application or internal operation to which an action is attributed. The interface alone cannot establish identity.
+_Avoid_: Transport, session ID
+
+**Execution Request**:
+An immutable description of an intended operation, its **Principal**, inputs, session, constraints and response preferences. Permissions are determined separately.
+_Avoid_: Command string, grant
+
+**Evidence Artifact**:
+A retained source record with an origin, integrity reference and capture status.
+_Avoid_: Finding, graph node
+
+**Observation**:
+A source-specific assertion at a point in time. Multiple observations about one entity may disagree.
+_Avoid_: Entity identity
+
+**Provenance**:
+The relationship between a **Finding**, its **Observations**, their source and the interpretation that produced it.
+_Avoid_: Primary Identity Key
+
+**Interpretation Revision**:
+An attributable result of interpreting an **Evidence Artifact** under a particular schema, configuration and interpreter version.
+_Avoid_: Overwrite
+
+**Event Replay**:
+Reconstruction of logical session state from the **Event Log**.
+_Avoid_: Reinterpretation, rerun
+
+**Artifact Reinterpretation**:
+Derivation of a new **Interpretation Revision** from retained evidence without repeating the originating operation.
+_Avoid_: Event replay
+
+**Execution Rerun**:
+A new operation that produces fresh observations.
+_Avoid_: Replay
 
 ## Security & Forensics
 
@@ -145,7 +185,7 @@ An append-only, tamper-evident JSONL ledger (`AuditRecord`) linking each supervi
 _Avoid_: Action history, command log, tracking file, audit dump
 
 **Scope Validator**:
-A high-leverage RadixTrie-backed network boundary engine in `ActionGateway` that enforces strict CIDR containment and permanently neutralizes cloud metadata/IMDS destinations under `GatePolicy.SAFE`.
+The part of the **Action Gateway** that checks declared destinations against the **Engagement Scope**. A successful check alone does not establish isolation.
 _Avoid_: Network filter, IP checker, range checker
 
 **Engagement Scope**:

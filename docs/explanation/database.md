@@ -286,7 +286,7 @@ Ether embeds `sqlite-vec` directly inside SQLite to provide low-millisecond offl
 1. **Deterministic Vector Generation**:
    `VectorEmbeddingEngine` maps the finding's `.to_semantic_text()` output into a 384-dimensional unit vector ($||v||_2 = 1.0$) via multi-hash signed random projections (3 projections per unigram, 2 per bigram, 4-grams for subword robustness).
 2. **Synchronized Upsert & Deletion**:
-   When findings are ingested via `store.upsert_findings_batch()`, corresponding rows in `vec_findings` are updated. When stale nodes are pruned or sessions are deleted, vector embeddings are automatically purged.
+   Graph upserts compute embeddings from the merged finding attributes and replace existing vectors by session and node key. Repeated or overlapping observations therefore keep one current vector per node. When stale nodes are pruned or sessions are deleted, vector embeddings are automatically purged.
 3. **k-NN Cosine Distance Search**:
    Queries are executed using `vec0`'s native k-NN vector match syntax:
    ```sql
