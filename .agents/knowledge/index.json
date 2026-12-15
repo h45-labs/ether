@@ -7,7 +7,9 @@
       ],
       "file_patterns": [
         "src/security/**",
-        "**/security/**"
+        "**/security/**",
+        "src/ether/gateway/**",
+        "src/ether/mcp/**"
       ]
     },
     "storage": {
@@ -17,7 +19,93 @@
       ],
       "file_patterns": [
         "src/storage/**",
-        "**/storage/**"
+        "**/storage/**",
+        "src/ether/graph/**"
+      ]
+    },
+    "execution": {
+      "path": ".agents/knowledge/execution.md",
+      "keywords": [
+        "authority",
+        "lifecycle",
+        "caller"
+      ],
+      "file_patterns": [
+        "src/ether/core/**",
+        "src/ether/gateway/**",
+        "src/ether/services/**"
+      ]
+    },
+    "evidence": {
+      "path": ".agents/knowledge/evidence.md",
+      "keywords": [
+        "provenance",
+        "replay",
+        "interpretation"
+      ],
+      "file_patterns": [
+        "src/ether/common/forensic_log.py",
+        "tools/**",
+        "src/ether/schemas/**"
+      ]
+    },
+    "interfaces": {
+      "path": ".agents/knowledge/interfaces.md",
+      "keywords": [
+        "cli",
+        "sdk",
+        "mcp"
+      ],
+      "file_patterns": [
+        "src/ether/cli/**",
+        "src/ether/mcp/**",
+        "src/ether/sdk.py"
+      ]
+    },
+    "verification": {
+      "path": ".agents/knowledge/verification.md",
+      "keywords": [
+        "benchmark",
+        "acceptance",
+        "closure"
+      ],
+      "file_patterns": [
+        "tests/**",
+        "scripts/bench*",
+        "docs/claims.md"
+      ]
+    },
+    "issue-workflow": {
+      "path": ".agents/knowledge/issue-workflow.md",
+      "keywords": [
+        "issue",
+        "worktree",
+        "recovery"
+      ],
+      "file_patterns": [
+        "AGENTS.md",
+        ".github/**",
+        "docs/CONTRIBUTING.md"
+      ]
+    },
+    "invariants": {
+      "path": ".agents/knowledge/invariants.md",
+      "keywords": [
+        "performance",
+        "thresholds"
+      ],
+      "file_patterns": [
+        "scripts/**",
+        "tests/benchmarks/**"
+      ]
+    },
+    "anti-patterns": {
+      "path": ".agents/knowledge/anti-patterns.md",
+      "keywords": [
+        "pitfalls"
+      ],
+      "file_patterns": [
+        "src/ether/**"
       ]
     }
   },

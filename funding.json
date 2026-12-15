@@ -17,10 +17,10 @@
       "name": "Ether",
       "description": "Headless, reactive process supervisor and deterministic graph telemetry engine for security tooling and AI agents. Spawns CLI security tools as pure argument vectors, normalizes outputs into typed Pydantic schemas, indexes findings by SHA-256 Primary Identity Keys in an event-sourced SQLite graph, and exposes results over CLI, Python SDK, and MCP with zero UI coupling.",
       "webpageUrl": {
-        "url": "https://github.com/h45sh/ether"
+        "url": "https://github.com/h45-labs/ether"
       },
       "repositoryUrl": {
-        "url": "https://github.com/h45sh/ether"
+        "url": "https://github.com/h45-labs/ether"
       },
       "licenses": [
         "spdx:MIT"

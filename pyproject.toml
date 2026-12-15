@@ -46,13 +46,13 @@ dev = [
 ether = "ether.cli.router:main"
 
 [project.urls]
-Homepage = "https://github.com/h45sh/ether"
-Documentation = "https://github.com/h45sh/ether/blob/main/docs/README.md"
-Repository = "https://github.com/h45sh/ether"
-Issues = "https://github.com/h45sh/ether/issues"
-Changelog = "https://github.com/h45sh/ether/blob/main/CHANGELOG.md"
-Roadmap = "https://github.com/h45sh/ether/blob/main/ROADMAP.md"
-Security = "https://github.com/h45sh/ether/blob/main/docs/SECURITY.md"
+Homepage = "https://github.com/h45-labs/ether"
+Documentation = "https://github.com/h45-labs/ether/blob/main/docs/README.md"
+Repository = "https://github.com/h45-labs/ether"
+Issues = "https://github.com/h45-labs/ether/issues"
+Changelog = "https://github.com/h45-labs/ether/blob/main/CHANGELOG.md"
+Roadmap = "https://github.com/h45-labs/ether/blob/main/ROADMAP.md"
+Security = "https://github.com/h45-labs/ether/blob/main/docs/SECURITY.md"
 
 [tool.hatch.build.targets.wheel]
 dev-mode-dirs = ["src", "."]

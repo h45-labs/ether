@@ -1,0 +1,41 @@
+name: Implementation task
+description: Define an independently verifiable Ether change or investigation.
+title: "[Task] "
+labels: ["type:task"]
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Objective and context
+      description: Describe the observed behavior, desired outcome and sanitized evidence. Use private advisories for sensitive security details.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and constraints
+      description: Identify the affected paths, architectural tier, invariants and what is out of scope.
+    validations:
+      required: true
+  - type: textarea
+    id: related
+    attributes:
+      label: Dependencies and existing work
+      description: Link the parent, cluster, blockers, overlapping changes and any reusable PRs. Set native relationships during triage.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Give checkable results, including expected failure behavior.
+      placeholder: |
+        - [ ] A repeatable fixture demonstrates the expected outcome.
+        - [ ] The regression test detects the original failure.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification and definition of done
+      description: Name the isolated tests, expected results, documentation or knowledge changes, and integration evidence required for closure.
+    validations:
+      required: true

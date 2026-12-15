@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Ether integrates security tools using the **Smart Adapter / Simple Core** architecture.
-        Refer to the [Adapter Authoring Guide](https://github.com/h45sh/ether/blob/main/docs/how-to/author-adapters.md) for details on writing Tier A coroutine and Tier B subprocess adapters.
+        Refer to the [Adapter Authoring Guide](https://github.com/h45-labs/ether/blob/main/docs/how-to/author-adapters.md) for details on writing Tier A coroutine and Tier B subprocess adapters.
   - type: input
     id: tool_name
     attributes:

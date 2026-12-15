@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thank you for reporting an issue! Please provide as much technical detail as possible.
-        If this is a security vulnerability, please refer to [SECURITY.md](https://github.com/h45sh/ether/blob/main/docs/SECURITY.md) instead.
+        If this is a security vulnerability, please refer to [SECURITY.md](https://github.com/h45-labs/ether/blob/main/docs/SECURITY.md) instead.
 
   - type: textarea
     id: description
@@ -36,7 +36,7 @@ body:
       label: Steps to Reproduce
       description: Exact steps or code snippet to reproduce the issue.
       placeholder: |
-        1. Run 'ether run <session_id> <tool> --target <target>'
+        1. Record the exact invocation with sensitive values redacted
         2. See error / unexpected behavior
     validations:
       required: true

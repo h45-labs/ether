@@ -4,6 +4,14 @@ Thank you for your interest in contributing to Ether! This guide covers our arch
 
 ---
 
+## Pick up an issue
+
+Start at [#133](https://github.com/h45-labs/ether/issues/133) or the [ready queue](https://github.com/h45-labs/ether/issues?q=is%3Aissue+is%3Aopen+label%3Aready-for-agent). For agent work, use `$ether-implement #123` with the chosen issue number. The [implementation form](../.github/ISSUE_TEMPLATE/implementation.yml) captures the outcome, evidence, scope, blockers and verification. Add a native parent and blockers during triage. Use the [PR template](../.github/PULL_REQUEST_TEMPLATE.md) to report the linked issue, review tier and test plan.
+
+Check current origin/dev, open PRs and [recovery work](https://github.com/h45-labs/ether/issues/136) before editing. Use a separate branch and worktree per concurrent unit. Share a change only when the work is atomic. Target dev for integration, then main for verified releases. A production hotfix can target main directly with a tracked reconciliation into dev.
+
+Use `Refs #N` for a partial change and `Fixes #N` for completed scope. Confirm the integrated revision satisfies each acceptance criterion before closing. Update affected examples and durable [agent guidance](../.agents/knowledge/issue-workflow.md). Link unrelated discoveries separately. See the [decision map](planning-decisions.md) for planned behavior. New adapters remain frozen until M2 and M3 exit. The guide below also applies to maintenance of existing adapters.
+
 ## 1. Architectural Philosophy: Smart Adapter / Simple Core
 
 Ether strictly decouples process execution and graph telemetry from cybersecurity tooling:
@@ -19,9 +27,9 @@ Ether strictly decouples process execution and graph telemetry from cybersecurit
 ## 2. Anatomy of a Tool Plugin
 
 > [!TIP]
-> **Use Ether DevKit for Scaffolding & Linting**: We strongly recommend using **[Ether DevKit (`ether-devkit`)](https://github.com/h45sh/ether-devkit)** to scaffold new tool plugins (`ether-devkit new <tool>`) and validate existing ones (`ether-devkit validate tools/<tool>`) against our architectural invariants before submitting a PR.
+> **Use Ether DevKit for Scaffolding & Linting**: We strongly recommend using **[Ether DevKit (`ether-devkit`)](https://github.com/h45-labs/ether-devkit)** to scaffold new tool plugins (`ether-devkit new <tool>`) and validate existing ones (`ether-devkit validate tools/<tool>`) against our architectural invariants before submitting a PR.
 >
-> Install globally with `pipx install git+https://github.com/h45sh/ether-devkit.git` or load the skill into your coding agent via `npx skills add h45sh/ether-devkit -g -y`.
+> Install globally with `pipx install git+https://github.com/h45-labs/ether-devkit.git` or load the skill into your coding agent via `npx skills add h45-labs/ether-devkit -g -y`.
 
 Every security tool plugin lives in its own subdirectory under `tools/<tool_name>/` and requires two files:
 

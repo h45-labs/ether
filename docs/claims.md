@@ -70,9 +70,9 @@ Finding schemas are shared across the interfaces. Each interface defines its own
 
 | # | Target | Milestone | Status |
 |---|---|---|---|
-| 22 | 100k nodes; p95 query < 100 ms; diff < 250 ms; snapshot < 1 s; RSS Δ < 50 MB | M2 ([#25](https://github.com/h45sh/ether/issues/25)) | Not measured. Current: 10k nodes → +52 MB, 17.4 s snapshot. |
-| 23 | ≥ 60% measured token reduction on `nmap -sV` | M3 ([#26](https://github.com/h45sh/ether/issues/26)) | One [archived action](benchmarks/README.md#archived-action-payload-measurements) used 4.3% more tokens for the diff than for stored output. The target remains unverified with standalone stdout and findings. |
-| 24 | 0 cross-tenant leaks under the adversarial escape suite | M4 ([#27](https://github.com/h45sh/ether/issues/27)) | Not measured. `SAFE` is currently a guardrail. |
+| 22 | 100k nodes; p95 query < 100 ms; diff < 250 ms; snapshot < 1 s; RSS Δ < 50 MB | M2 ([#25](https://github.com/h45-labs/ether/issues/25)) | Not measured. Current: 10k nodes → +52 MB, 17.4 s snapshot. |
+| 23 | ≥ 60% measured token reduction on `nmap -sV` | M3 ([#26](https://github.com/h45-labs/ether/issues/26)) | One [archived action](benchmarks/README.md#archived-action-payload-measurements) used 4.3% more tokens for the diff than for stored output. The target remains unverified with standalone stdout and findings. |
+| 24 | 0 cross-tenant leaks under the adversarial escape suite | M4 ([#27](https://github.com/h45-labs/ether/issues/27)) | Not measured. `SAFE` is currently a guardrail. |
 
 ---
 
@@ -83,4 +83,4 @@ Finding schemas are shared across the interfaces. Each interface defines its own
 3. Assign one verdict.
 4. If the verdict is not **PROVEN**, either qualify the public wording or remove the claim.
 
-The docs gate (`scripts/check_docs_claims.py`) fails CI when retired phrases reappear in public docs. Remediation work is tracked in GitHub Issues; the milestone epics are [#24](https://github.com/h45sh/ether/issues/24) through [#29](https://github.com/h45sh/ether/issues/29).
+The docs gate (`scripts/check_docs_claims.py`) fails CI when retired phrases reappear in public docs. Remediation work is tracked in GitHub Issues; the milestone epics are [#24](https://github.com/h45-labs/ether/issues/24) through [#29](https://github.com/h45-labs/ether/issues/29).

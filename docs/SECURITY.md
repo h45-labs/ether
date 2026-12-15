@@ -19,7 +19,7 @@ The Ether maintainers take security and process isolation seriously. If you disc
 
 ### Preferred Reporting Channel
 
-* **GitHub Private Vulnerability Reporting**: Navigate to the [Ether Security Advisory tab](https://github.com/h45sh/ether/security/advisories/new) and submit a private report.
+* **GitHub Private Vulnerability Reporting**: Navigate to the [Ether Security Advisory tab](https://github.com/h45-labs/ether/security/advisories/new) and submit a private report.
 * **Direct Maintainer Contact**: If the advisory portal is unavailable, contact the project maintainer directly at `harshwardhan@h45sh.com` with the subject line `[SECURITY] Ether Vulnerability Report`.
 
 ### What to Include

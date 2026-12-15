@@ -3,8 +3,8 @@ FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1
 
 LABEL org.opencontainers.image.title="Ether" \
       org.opencontainers.image.description="Reactive Telemetry & Process Supervisor Substrate for Cybersecurity Tooling & Autonomous AI Agents" \
-      org.opencontainers.image.url="https://github.com/h45sh/ether" \
-      org.opencontainers.image.source="https://github.com/h45sh/ether"
+      org.opencontainers.image.url="https://github.com/h45-labs/ether" \
+      org.opencontainers.image.source="https://github.com/h45-labs/ether"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \

@@ -8,14 +8,14 @@ Adding or modifying a security tool is strictly additive: create a folder in `to
 
 ## 0. Fast-Track Authoring with Ether DevKit (`ether-devkit`)
 
-The recommended way to author, scaffold, and validate adapters is using the official **[Ether DevKit (`ether-devkit`)](https://github.com/h45sh/ether-devkit)** CLI and AI coding agent skill:
+The recommended way to author, scaffold, and validate adapters is using the official **[Ether DevKit (`ether-devkit`)](https://github.com/h45-labs/ether-devkit)** CLI and AI coding agent skill:
 
 ```bash
 # Install the DevKit CLI via pipx (recommended) or pip
-pipx install git+https://github.com/h45sh/ether-devkit.git
+pipx install git+https://github.com/h45-labs/ether-devkit.git
 
 # Or install the agent skill directly into your AI coding assistant (Antigravity, Cursor, Claude Code)
-npx skills add h45sh/ether-devkit -g -y
+npx skills add h45-labs/ether-devkit -g -y
 ```
 
 ### Scaffold a New Adapter in Seconds
