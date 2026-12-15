@@ -1,6 +1,6 @@
 # Graph scale and low-resource verification
 
-Run the advisory Linux workload from the repository root with temporary storage.
+Run the enforced Linux workload from the repository root with temporary storage.
 
 ```sh
 PYTHONPATH=src .venv/bin/python scripts/bench_graph_scale.py \
@@ -84,3 +84,14 @@ for profile in baseline constrained; do
      --sizes 1000,10000 --seed 42 --warmup 1 --samples 3 --storage tempfile --profile "$profile")
 done
 ```
+
+## Wave 5 / M2 exit verification (`dev@1374be6`)
+
+On Linux x86-64 (Intel Core i7-9750H, Python 3.12.12, SQLite 3.50.4), `scripts/bench_graph_scale.py --sizes 1000,10000,100000 --seed 42 --budget 2000 --warmup 1 --samples 3 --profile paired --storage tempfile --snapshot-timeout 30 --enforce --gate target --json` passed all strict M2 targets across all 1k, 10k, and 100k baseline and constrained runs:
+
+| 100,000 graph nodes (`dev@1374be6`) | Ingest p50 (findings/s) | Ingest RSS Δ | Query p95 | Diff p95 | Snapshot p95 | Strict M2 Target |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Baseline | 2,085.4 | 9.66 MiB | 1.41 ms | 94.13 ms | 734.15 ms | All passed |
+| Constrained | 4,198.1 | 0.03 MiB | 1.39 ms | 97.43 ms | 683.93 ms | All passed |
+
+All 8 negative controls (`--negative-control --gate ci`) passed (`all_caught: true`).

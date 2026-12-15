@@ -41,7 +41,7 @@ Verdicts:
 | 14 | 18 MCP tools | `README.md`; `docs/benchmarks/README.md` 85 | The [CLI and MCP inventory](#cli-and-mcp-inventory) records the runtime tool list. | **PROVEN** | Count only. |
 | 15 | 648 hostile streams, 0% crash | `docs/benchmarks/README.md` 55; `README.md` 361 | `tests/unit/test_parsers/test_fuzz_all_adapters.py` (36 × 18). | **PROVEN** | Parser crash resilience only. |
 | 16 | 0.366 MB RSS delta under a 15 MB flood | `README.md` 352; `docs/benchmarks/README.md` 40 | Benchmark suite. | **PROVEN** | Log buffer only. |
-| 17 | "<10 MB per active job" | `README.md` 44, 71, 92, 326; `docs/explanation/architecture.md` 71, 147 | Ring buffer is byte-bounded (2 MB / 5,000 chunks); benchmark 40. | **PROVEN** | Log buffer only. **Graph queries are separate and currently scale O(N)** — see `ROADMAP.md` M2. |
+| 17 | "<10 MB per active job" | `README.md` 44, 71, 92, 326; `docs/explanation/architecture.md` 71, 147 | Ring buffer is byte-bounded (2 MB / 5,000 chunks); benchmark 40. | **PROVEN** | Log buffer only. Projected graph queries (`query_nodes_projected`) are bounded and indexed (1.41 ms p95 at 100k nodes); full-session exports assemble paginated results in memory. |
 | 18 | 100% headless | `README.md` 321; `AGENTS.md` | Tier 0 AST gate; no Textual/curses imports. | **PROVEN** | No UI code. |
 | 19 | 100% idempotent graph ingestion | `README.md` 364 | PIK property tests; `WriteQueue` ownership test. | **PROVEN** | PIK merge semantics. |
 | 20 | 100% verifiable audit chain | `README.md` 363 | Ed25519 seal + tamper tests (`tests/security/test_adversarial_boundaries.py`). | **PROVEN** | Hash-chain integrity. |
@@ -80,7 +80,7 @@ Finding schemas are shared across the interfaces. Each interface defines its own
 
 | # | Target | Milestone | Status |
 |---|---|---|---|
-| 22 | 100k nodes; p95 query < 100 ms; diff < 250 ms; snapshot < 1 s; RSS Δ < 50 MB | M2 ([#25](https://github.com/h45-labs/ether/issues/25)) | Not measured. Current: 10k nodes → +52 MB, 17.4 s snapshot. |
+| 22 | 100k nodes; p95 query < 100 ms; diff < 250 ms; snapshot < 1 s; RSS Δ < 50 MB | M2 ([#25](https://github.com/h45-labs/ether/issues/25)) | Measured on `dev@1374be6` (`--enforce --gate target`, paired tempfile, 1 warmup, 3 samples): baseline 100k ingest p50 2,085.4/s, RSS Δ 9.66 MiB, query p95 1.41 ms, diff p95 94.13 ms, snapshot p95 734.15 ms (constrained 100k: 4,198.1/s, RSS Δ 0.03 MiB, query 1.39 ms, diff 97.43 ms, snapshot 683.93 ms). Calibrated CI gate (`--gate ci`) enforced in `.github/workflows/graph-scale.yml`. |
 | 23 | ≥ 60% measured token reduction on `nmap -sV` | M3 ([#26](https://github.com/h45-labs/ether/issues/26)) | One [archived action](benchmarks/README.md#archived-action-payload-measurements) used 4.3% more tokens for the diff than for stored output. The target remains unverified with standalone stdout and findings. |
 | 24 | 0 cross-tenant leaks under the adversarial escape suite | M4 ([#27](https://github.com/h45-labs/ether/issues/27)) | Not measured. `SAFE` is currently a guardrail. |
 
