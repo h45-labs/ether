@@ -81,7 +81,7 @@
       "manifest_sha256": "e62d0a25399a506d15debbadb679e5cc370f4a71f45979641fd5374470ef1638"
     },
     "nikto": {
-      "adapter_sha256": "6958eeaa0fd0829a2adcb5dcc37cedbbb14cd12d2c47badcfb87010f07567068",
+      "adapter_sha256": "d825839156c66369609434494f7f126e10c7df95fc05737c80501906bd552ef7",
       "manifest_sha256": "9c85f68cb348d91a8bf8eb8f21092b239a8ad70536f03193e7525c8a16302f69"
     },
     "nmap": {
