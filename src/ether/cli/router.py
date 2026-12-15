@@ -681,21 +681,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_coroutine(coro):
-    """Run an async coroutine, safely handling environments where an event loop is already running."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-
-    if loop and loop.is_running():
-        import concurrent.futures
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
-    return asyncio.run(coro)
-
-
 def _split_leading_options(argv: List[str]) -> tuple[List[str], List[str], List[str]]:
     """Split leading options from the command, retaining option/value pairs."""
     global_options: List[str] = []
@@ -1191,8 +1176,8 @@ def _resolve_shorthand_help(argv: List[str], *, is_json: bool, is_quiet: bool) -
     return handle_tool_preview(args)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    """CLI execution entrypoint."""
+async def async_main(argv: Optional[List[str]] = None) -> int:
+    """Asynchronous CLI execution entrypoint."""
     if argv is None:
         argv = sys.argv[1:]
     is_json_raw, is_quiet_raw = detect_output_flags(argv)
@@ -1265,7 +1250,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         if args.subcommand == "doctor":
-            return _run_coroutine(handle_doctor(args, context))
+            return await handle_doctor(args, context)
 
         elif args.subcommand == "tool":
             if args.tool_action == "info":
@@ -1275,61 +1260,61 @@ def main(argv: Optional[List[str]] = None) -> int:
             return handle_tool_list(args, context)
 
         elif args.subcommand == "run":
-            return _run_coroutine(handle_run(args, context))
+            return await handle_run(args, context)
 
         elif args.subcommand == "session":
             if args.session_action == "create":
-                return _run_coroutine(handle_session_create(args, context))
+                return await handle_session_create(args, context)
             elif args.session_action == "verify-audit":
-                return _run_coroutine(handle_session_verify_audit(args, context))
+                return await handle_session_verify_audit(args, context)
             elif args.session_action == "close":
-                return _run_coroutine(handle_session_close(args, context))
+                return await handle_session_close(args, context)
             elif args.session_action == "use":
-                return _run_coroutine(handle_session_use(args, context))
-            return _run_coroutine(handle_session_list(args, context))
+                return await handle_session_use(args, context)
+            return await handle_session_list(args, context)
 
         elif args.subcommand == "graph":
             if args.graph_action == "export":
-                return _run_coroutine(handle_graph_export(args, context))
+                return await handle_graph_export(args, context)
             elif args.graph_action == "import":
-                return _run_coroutine(handle_graph_import(args, context))
+                return await handle_graph_import(args, context)
             elif args.graph_action == "prune":
-                return _run_coroutine(handle_graph_prune(args, context))
+                return await handle_graph_prune(args, context)
             elif args.graph_action == "search":
-                return _run_coroutine(handle_graph_search(args, context))
+                return await handle_graph_search(args, context)
             elif args.graph_action == "belief":
-                return _run_coroutine(handle_graph_belief(args, context))
+                return await handle_graph_belief(args, context)
             elif args.graph_action == "attack-path":
-                return _run_coroutine(handle_graph_attack_path(args, context))
+                return await handle_graph_attack_path(args, context)
             elif args.graph_action == "blast-radius":
-                return _run_coroutine(handle_graph_blast_radius(args, context))
+                return await handle_graph_blast_radius(args, context)
             elif args.graph_action == "crown-jewels":
-                return _run_coroutine(handle_graph_crown_jewels(args, context))
+                return await handle_graph_crown_jewels(args, context)
             elif args.graph_action == "tree":
-                return _run_coroutine(handle_graph_tree(args, context))
-            return _run_coroutine(handle_graph_list_nodes(args, context))
+                return await handle_graph_tree(args, context)
+            return await handle_graph_list_nodes(args, context)
 
         elif args.subcommand == "telemetry":
             if args.telemetry_action == "diff":
-                return _run_coroutine(handle_telemetry_diff(args, context))
+                return await handle_telemetry_diff(args, context)
             elif args.telemetry_action == "health":
-                return _run_coroutine(handle_telemetry_health(args, context))
-            return _run_coroutine(handle_telemetry_snapshot(args, context))
+                return await handle_telemetry_health(args, context)
+            return await handle_telemetry_snapshot(args, context)
 
         elif args.subcommand == "logs":
             return handle_logs(args, context)
 
         elif args.subcommand == "mcp":
-            return _run_coroutine(handle_mcp(args, context))
+            return await handle_mcp(args, context)
 
         elif args.subcommand == "pipeline":
-            return _run_coroutine(handle_pipeline_run(args, context))
+            return await handle_pipeline_run(args, context)
 
         elif args.subcommand == "drift":
             if args.drift_action == "export-baseline":
-                return _run_coroutine(handle_drift_export_baseline(args, context))
+                return await handle_drift_export_baseline(args, context)
             elif args.drift_action == "audit":
-                return _run_coroutine(handle_drift_audit(args, context))
+                return await handle_drift_audit(args, context)
             else:
                 if context.is_json or context.is_quiet:
                     emit_error_response(
@@ -1354,16 +1339,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             return handle_config_show(args, context)
 
         elif args.subcommand == "status":
-            return _run_coroutine(handle_status(args, context))
+            return await handle_status(args, context)
 
         elif args.subcommand == "ps":
-            return _run_coroutine(handle_ps(args, context))
+            return await handle_ps(args, context)
 
         elif args.subcommand == "kill":
-            return _run_coroutine(handle_kill(args, context))
+            return await handle_kill(args, context)
 
         elif args.subcommand == "report":
-            return _run_coroutine(handle_report(args, context))
+            return await handle_report(args, context)
 
         else:
             if context.is_json or context.is_quiet:
@@ -1422,6 +1407,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             emit_stderr=not context.verbose,
         )
         return EXIT_RUNTIME_ERROR
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """CLI execution entrypoint."""
+    return asyncio.run(async_main(argv))
 
 
 if __name__ == "__main__":

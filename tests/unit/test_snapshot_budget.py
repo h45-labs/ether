@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 
 from ether import Ether
-from ether.cli.router import main
+from ether.cli.router import async_main
 from ether.config import EtherSettings, TelemetrySettings
 from ether.graph.store import GraphStore
 from ether.mcp.server import create_mcp_server
@@ -43,7 +43,7 @@ async def test_cli_snapshot_budget(snapshot_graph, tmp_path, capsys, flags, incl
     config.write_text("[telemetry]\ndefault_token_budget = 100\n")
 
     assert (
-        main(
+        await async_main(
             [
                 "telemetry",
                 "snapshot",

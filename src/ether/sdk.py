@@ -58,6 +58,8 @@ class Ether:
         session_id: Optional[str] = None,
         settings: Optional[EtherSettings] = None,
         caller: Optional[CallerIdentity] = None,
+        embedding_engine: Optional[Any] = None,
+        lhost_resolver: Optional[Any] = None,
     ) -> AsyncIterator["Ether"]:
         """Open an initialized Ether SDK session with automatic resource cleanup."""
         cfg = settings or EtherSettings.load(data_dir=data_dir)
@@ -79,13 +81,19 @@ class Ether:
         reg = ToolRegistry(tools_dir=resolved_tools, settings=cfg)
         reg.load_tools()
 
-        store = GraphStore(resolved_db, settings=cfg)
+        store = GraphStore(resolved_db, settings=cfg, embedding_engine=embedding_engine)
         await store.initialize()
         instance: Optional[Ether] = None
         try:
             if session_id is None:
                 _, session_id = await store.get_or_create_default_session()
-            gw = ActionGateway(registry=reg, store=store, policy=gate_policy, settings=cfg)
+            gw = ActionGateway(
+                registry=reg,
+                store=store,
+                policy=gate_policy,
+                settings=cfg,
+                lhost_resolver=lhost_resolver,
+            )
             instance = cls(
                 store=store,
                 registry=reg,

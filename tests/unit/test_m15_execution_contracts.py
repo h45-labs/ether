@@ -603,7 +603,7 @@ async def test_cli_caller_identity_resolution_and_escalation_denial(tmp_path, mo
         CliContext,
         resolve_cli_caller,
     )
-    from ether.cli.router import build_parser, main
+    from ether.cli.router import async_main, build_parser
 
     for env_key in (
         "CI",
@@ -676,7 +676,7 @@ async def test_cli_caller_identity_resolution_and_escalation_denial(tmp_path, mo
         )
 
     # End-to-end CLI invocation with forged trust source returns SCOPE_BLOCKED
-    code_forged = main(
+    code_forged = await async_main(
         [
             "--data-dir",
             str(tmp_path / "cli_forged"),
@@ -697,7 +697,7 @@ async def test_cli_caller_identity_resolution_and_escalation_denial(tmp_path, mo
 
     # Automated/delegated CLI cannot escalate to --policy unrestricted
     for flag_set in (["--automated"], ["--delegated-by", "agent-1"]):
-        code_unres = main(
+        code_unres = await async_main(
             [
                 "--data-dir",
                 str(tmp_path / "cli_unres"),

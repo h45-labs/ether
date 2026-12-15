@@ -22,7 +22,7 @@ from typing import (
 )
 
 from ether.common.exceptions import EtherError
-from ether.gateway.network import get_lhost_info
+from ether.gateway.network import LhostResolver, get_lhost_info
 from ether.gateway.scope import (
     METADATA_HOSTNAMES,
     METADATA_IPS,
@@ -224,6 +224,7 @@ class ActionGateway:
         gate_mode: Optional[GateMode] = None,
         deployment_grant: Optional[PermissionGrant] = None,
         policy_version: str = POLICY_VERSION,
+        lhost_resolver: Optional[Callable[[], Tuple[Optional[str], Optional[str]]]] = None,
     ):
         self.registry = registry
         self.store = store
@@ -235,6 +236,9 @@ class ActionGateway:
         self.isolation_verified = False
         self.policy_version = policy_version
         self._explicit_deployment_grant = deployment_grant
+        self._lhost_resolver: Callable[[], Tuple[Optional[str], Optional[str]]] = (
+            lhost_resolver if lhost_resolver is not None else LhostResolver()
+        )
         self._audit_log: Deque[AuthorizationAuditRecord] = deque(maxlen=1000)
         self._session_request_counts: Dict[str, int] = {}
         if scope is not None:
@@ -784,6 +788,10 @@ class ActionGateway:
 
         resolved["WORDLIST"] = str(resolve_wordlist(DEFAULT_WORDLIST_NAME))
         return resolved
+
+    def resolve_variables(self, pik: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Resolve entity variables using this gateway instance's isolated LHOST resolver."""
+        return self.resolve_entity_variables(pik=pik, lhost_resolver=self._lhost_resolver)
 
     @staticmethod
     def interpolate_variables(text: str, variables: Dict[str, Any]) -> str:

@@ -13,7 +13,7 @@ import pytest
 
 from ether.cli.commands.run import handle_run
 from ether.cli.context import EXIT_MISSING_DEP, EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
-from ether.cli.router import main
+from ether.cli.router import async_main
 from ether.config import EtherSettings
 from ether.gateway.gate import GatePolicy
 from ether.graph.store import GraphStore
@@ -49,7 +49,7 @@ async def test_parity_success_cli_sdk_mcp(tmp_path, monkeypatch, request, capsys
     # 1. CLI
     cli_data = tmp_path / "cli_data"
     cli_db = tmp_path / "cli.db"
-    code = main(
+    code = await async_main(
         [
             "--data-dir",
             str(cli_data),
@@ -105,7 +105,7 @@ async def test_parity_scope_blocked_denial_cli_sdk_mcp(tmp_path, capsys):
 
     # 1. CLI
     cli_db = tmp_path / "cli_deny.db"
-    code = main(
+    code = await async_main(
         [
             "--data-dir",
             str(tmp_path / "cli_deny"),
@@ -159,7 +159,7 @@ async def test_parity_unknown_tool_cli_sdk_mcp(tmp_path, capsys):
     tool = "nonexistent_tool_xyz"
     target = "192.0.2.1"
 
-    code = main(
+    code = await async_main(
         [
             "--data-dir",
             str(tmp_path / "cli_missing"),
@@ -311,7 +311,7 @@ async def test_parity_execution_timeout_vs_wait_timeout_cli_sdk_mcp(
         _install_stub_subfinder(tmp_path, monkeypatch, request, pid_file, ready_file)
 
         if iface == "cli":
-            code = main(
+            code = await async_main(
                 [
                     "--data-dir",
                     str(tmp_path / "cli_exec_to"),
@@ -366,7 +366,7 @@ async def test_parity_execution_timeout_vs_wait_timeout_cli_sdk_mcp(
     cli_pid = tmp_path / "wait_cli.pid"
     cli_ready = tmp_path / "wait_cli.ready"
     _install_stub_subfinder(tmp_path, monkeypatch, request, cli_pid, cli_ready)
-    code = main(
+    code = await async_main(
         [
             "--data-dir",
             str(tmp_path / "cli_wait"),
@@ -607,7 +607,7 @@ async def test_cli_kill_emits_partial_diff(tmp_path, capsys):
     finally:
         await store.close()
 
-    code = main(["--data-dir", data_dir, "--db", db_path, "-j", "kill", action_id])
+    code = await async_main(["--data-dir", data_dir, "--db", db_path, "-j", "kill", action_id])
     assert code == EXIT_SUCCESS
     payload = json.loads(capsys.readouterr().out)
     assert payload["aborted"] is True

@@ -630,7 +630,10 @@ class ExecutionSession:
             action.params["flags"] = list(action.authorized_args)
             flags_str = shlex.join(action.authorized_args)
         else:
-            resolved_vars = self.gateway.resolve_entity_variables(pik)
+            if hasattr(self.gateway, "resolve_variables"):
+                resolved_vars = self.gateway.resolve_variables(pik)
+            else:
+                resolved_vars = self.gateway.resolve_entity_variables(pik)
             if isinstance(flags_val, (list, tuple)):
                 if not all(isinstance(arg, str) for arg in flags_val):
                     raise ValueError("Expected string arguments.")

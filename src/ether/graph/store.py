@@ -166,6 +166,7 @@ class GraphStore:
         crypto_engine: Optional[Any] = None,
         sqlcipher_enabled: bool = False,
         settings: Optional[Any] = None,
+        embedding_engine: Optional[Any] = None,
     ):
         self.db_path = db_path
         self._settings = settings
@@ -192,7 +193,7 @@ class GraphStore:
             batch_window_seconds=batch_win,
             max_batch_size=max_batch,
         )
-        self.vector_index = VectorIndex()
+        self.vector_index = VectorIndex(embedding_engine=embedding_engine)
         self.fts_index = FtsIndex()
         self.search_engine = GraphSearchEngine(self.fts_index, self.vector_index)
         self._read_pool: List[aiosqlite.Connection] = []

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from ether.cli.router import main
+from ether.cli.router import async_main
 from ether.graph.store import GraphStore
 from ether.schemas.network import NetworkHost, NetworkService
 
@@ -27,7 +27,9 @@ async def test_cli_drift_export_and_audit(tmp_path: Path, capsys):
     await store.close()
 
     # 1. Export baseline via CLI with positional args
-    rc = main(["--db", db_file, "drift", "export-baseline", sess_id, "--out", baseline_file])
+    rc = await async_main(
+        ["--db", db_file, "drift", "export-baseline", sess_id, "--out", baseline_file]
+    )
     assert rc == 0
     assert Path(baseline_file).exists()
     capsys.readouterr()  # Clear stdout buffer
@@ -37,7 +39,9 @@ async def test_cli_drift_export_and_audit(tmp_path: Path, capsys):
     assert len(data["nodes"]) >= 2
 
     # 2. Audit same session (zero drift)
-    rc = main(["--db", db_file, "drift", "audit", sess_id, "--baseline", baseline_file, "--json"])
+    rc = await async_main(
+        ["--db", db_file, "drift", "audit", sess_id, "--baseline", baseline_file, "--json"]
+    )
     assert rc == 0
     out = capsys.readouterr().out
     report_dict = json.loads(out)
@@ -45,7 +49,7 @@ async def test_cli_drift_export_and_audit(tmp_path: Path, capsys):
     assert len(report_dict["discrepancies"]) == 0
 
     # 3. Parameter symmetry: test with --session option instead of positional
-    rc = main(
+    rc = await async_main(
         [
             "--db",
             db_file,
