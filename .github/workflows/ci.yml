@@ -13,11 +13,6 @@ on:
       - "LICENSE"
   pull_request:
     branches: [ "main", "dev" ]
-    paths-ignore:
-      - "docs/**"
-      - "*.md"
-      - ".gitignore"
-      - "LICENSE"
   workflow_dispatch:
 
 concurrency:
@@ -25,6 +20,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  security:
+    name: Execution Security & Isolation
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    steps:
+      - name: Checkout repository
+        uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "latest"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify Lockfile Integrity
+        run: uv lock --check
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Verify execution security and isolation
+        env:
+          ETHER_REQUIRE_NETNS_TEST: "1"
+        run: |
+          export HOME="$(mktemp -d)"
+          .venv/bin/python -m pytest -q tests/security --no-cov
+
   lint:
     name: Code Quality & Schema Verification
     runs-on: blacksmith-4vcpu-ubuntu-2604

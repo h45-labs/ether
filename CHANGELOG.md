@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### 0.1.5 stabilization
+
+- Verify [SDK compatibility](docs/sdk-compatibility.md) against an installed wheel, including session recovery, seal enforcement and optional index degradation.
+- Add [offline evidence summaries and explicit retention controls](docs/evidence-lifecycle.md). Evidence capture remains opt-in.
+- Run [session isolation checks](docs/isolation-verification.md) on pull requests and verify [bounded graph reads](docs/benchmarks/graph-scale.md) with both optional indexes disabled.
+- Keep release builds and mutation tests in temporary directories so preflight preserves existing artifacts and source files.
+
 ### Fixed
 
 - Nuclei retains diagnostic output for forensic logging by default and excludes generic WAF detection records from technology findings. HTTP(S) finding URLs use the graph's canonical endpoint format.

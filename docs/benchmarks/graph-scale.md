@@ -11,7 +11,7 @@ PYTHONPATH=src .venv/bin/python scripts/bench_graph_scale.py --negative-control
 
 Each input service creates one implicit host. The last service and host belong to the diff action. The requested size counts both kinds of node. Throughput counts input findings per second. The timed query returns the first 100 service IDs and statuses in ID order. The harness checks those IDs against a separate full load, checks the service and total counts, and checks a second session for leakage. Timeline replay measures reading events. The separate SessionReplayer tests check canonical reconstruction.
 
-The constrained run disables sqlite-vec before opening SQLite and sets a 512 KiB page cache, file-backed temporary storage, no memory mapping and one SQLite worker. Exact reads must still work. Semantic search returns an empty list when the vector index is unavailable. The SQLite settings do not enforce an OS memory ceiling.
+The constrained run disables FTS5 and sqlite-vec before opening SQLite and sets a 512 KiB page cache, file-backed temporary storage, no memory mapping and one SQLite worker. Exact reads must still work. Semantic search returns an empty list when the vector index is unavailable. The SQLite settings do not enforce an OS memory ceiling.
 
 RSS deltas start after fixture allocation. The ingest delta excludes subsequent full reads. The peak metric measures the increase in the process high-water mark, so repeated samples can reuse a previous peak. Compare fresh processes for independent peak measurements.
 
@@ -53,3 +53,22 @@ On the same workstation, the branch based on 76fd466 used the command above with
 The largest process high-water increase was 323.4 MiB including the deliberately unbounded reference load. This exceeds the ingest-only memory budget when measured across the entire workload. Three samples give a nearest-rank p95 equal to the slowest sample. These local results do not establish CI variance or the performance of every graph shape.
 
 The benchmark now compares the IDs returned in the action diff with the reference graph. Incorrect results or failed isolation checks fail the command even in advisory mode. Slow and incorrect diffs have separate negative controls. Latency and throughput remain advisory unless `--enforce` is selected.
+
+## 0.1.5 constrained operation
+
+On Linux x86-64 with an i7-9750H, Python 3.12.12 and SQLite 3.50.4, both profiles ran in separate processes with a 1 GiB virtual address space limit. Each process ran both sizes in order. The 10,000-node results below use three samples after one warmup. The p95 is the slowest sample.
+
+| Profile | Findings/s, median | Projected query p95 | Action diff p95 | Snapshot p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 3,029 | 1.4 ms | 19.7 ms | 145.2 ms |
+| Constrained | 6,278 | 1.8 ms | 9.9 ms | 157.0 ms |
+
+Both sizes passed ID equivalence, session isolation and SQLite integrity checks. Without either optional index, ranked search reported both missing indexes and returned the requested exact ID. The process limit bounds virtual memory. It does not model a machine with 1 GiB of physical RAM.
+
+```sh
+for profile in baseline constrained; do
+  (ulimit -v 1048576
+   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=src .venv/bin/python scripts/bench_graph_scale.py \
+     --sizes 1000,10000 --seed 42 --warmup 1 --samples 3 --storage tempfile --profile "$profile")
+done
+```

@@ -276,6 +276,8 @@ class SessionReplayer:
                 "identity.migration",
                 "system.close",
                 "system.reopen",
+                "system.evidence.expiry_denied",
+                "system.evidence.expired",
             ):
                 replayed_count += 1
                 continue

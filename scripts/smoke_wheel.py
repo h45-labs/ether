@@ -126,6 +126,9 @@ def main() -> None:
     finally:
         missing.rename(lock)
 
+    sdk_smoke = Path(__file__).resolve().with_name("smoke_sdk_compatibility.py")
+    subprocess.run([sys.executable, "-I", str(sdk_smoke)], check=True, env=env, timeout=30)
+
 
 if __name__ == "__main__":
     main()

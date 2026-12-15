@@ -7,13 +7,13 @@ set -euo pipefail
 # Usage:
 #   ./scripts/release.sh <version>
 # Example:
-#   ./scripts/release.sh 0.2.0
+#   ./scripts/release.sh 0.1.5
 # ==============================================================================
 
 NEW_VERSION="${1:-}"
-if [ -z "$NEW_VERSION" ]; then
-    echo "[-] Error: Missing version argument."
-    echo "Usage: $0 <version> (e.g. $0 0.2.0)"
+if [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "[-] Error: Expected a numeric major.minor.patch version."
+    echo "Usage: $0 <version> (e.g. $0 0.1.5)"
     exit 1
 fi
 
@@ -71,7 +71,9 @@ fi
 # 4. Commit and Tag
 echo "[*] Step 3/4: Committing version bump and creating git tag v$NEW_VERSION..."
 git add -- "${release_files[@]}"
-git commit -m "chore(release): bump version to $NEW_VERSION"
+if ! git diff --cached --quiet; then
+    git commit -m "chore(release): bump version to $NEW_VERSION"
+fi
 git tag -a "v$NEW_VERSION" -m "Release v$NEW_VERSION"
 
 # 5. Push instructions
