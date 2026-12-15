@@ -188,6 +188,7 @@ class Ether:
     ) -> Dict[str, Any]:
         """Return the full entity graph (nodes and edges) for the session."""
         sid = session_id or self.session_id or ""
+        # ether-allow-full-load: cold-path full session graph export
         nodes, edges = await self.store.get_graph(sid, include_stale=include_stale)
         return {
             "session_id": sid,

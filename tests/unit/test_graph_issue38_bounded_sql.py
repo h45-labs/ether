@@ -237,3 +237,95 @@ async def test_compute_graph_diff_100k_nodes_under_250ms(tmp_path):
         assert ts_ms < 250.0, f"100k baseline_timestamp diff took {ts_ms:.1f}ms"
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.fast
+async def test_evaluate_and_persist_paginated_equivalence_and_isolation(monkeypatch):
+    """Verify paginated evaluate_and_persist matches in-memory oracle across multiple pages."""
+    import ether.graph.analytics as analytics_mod
+
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("PaginatedBeliefWS")
+        sess_a = await store.create_session(ws_id, "SessA")
+        sess_b = await store.create_session(ws_id, "SessB")
+
+        # Host + multiple services (banner honeypot, tarpit, corroborated service, IP-fallback service)
+        await store.upsert_finding(sess_a, NetworkHost.create(ip="10.9.0.1"))
+        await store.upsert_finding(
+            sess_a,
+            NetworkService.create(
+                host_ip="10.9.0.1", port=2222, service_name="ssh", banner="SSH-2.0-Cowrie"
+            ),
+        )
+        await store.upsert_finding(
+            sess_a,
+            NetworkService.create(
+                host_ip="10.9.0.1", port=8080, service_name="http", is_tarpit=True
+            ),
+        )
+        svc_corr = NetworkService.create(host_ip="10.9.0.1", port=443, service_name="https")
+        svc_corr_id = await store.upsert_finding(sess_a, svc_corr)
+        await store.upsert_finding(sess_a, svc_corr)  # bump observation_count > 1
+
+        # Older-style service without edges (relies on host_ip fallback)
+        svc_no_edge = NetworkService.create(host_ip="10.9.0.1", port=9000, service_name="custom")
+        svc_no_edge_id = await store.upsert_finding(sess_a, svc_no_edge)
+        async with store._get_conn() as db:
+            await db.execute(
+                "DELETE FROM edges WHERE session_id = ? AND target_id = ?",
+                (sess_a, svc_no_edge_id),
+            )
+            await db.commit()
+
+        # Isolated session B noise that must not leak into sess_a
+        await store.upsert_finding(sess_b, NetworkHost.create(ip="10.9.0.1"))
+        await store.upsert_finding(
+            sess_b,
+            NetworkService.create(host_ip="10.9.0.1", port=22, service_name="ssh", banner="cowrie"),
+        )
+
+        # Compute oracle before forbidding full loads
+        raw_nodes = await store.get_all_nodes(sess_a)  # ether-allow-full-load: test oracle
+        raw_edges = await store.get_all_edges(sess_a)  # ether-allow-full-load: test oracle
+        expected = GraphAnalyticsEngine(raw_nodes, raw_edges).evaluate_deception()
+
+        monkeypatch.setattr(store, "get_all_nodes", _forbid_full_load)
+        monkeypatch.setattr(store, "get_all_edges", _forbid_full_load)
+        monkeypatch.setattr(store, "get_graph", _forbid_full_load)
+
+        node_page_limits: list[int] = []
+        edge_page_limits: list[int] = []
+        orig_query_nodes = analytics_mod.query_nodes_projected
+        orig_query_edges = analytics_mod.query_session_edges
+
+        async def _spy_nodes(*args, **kwargs):
+            node_page_limits.append(kwargs["limit"])
+            return await orig_query_nodes(*args, **kwargs)
+
+        async def _spy_edges(*args, **kwargs):
+            edge_page_limits.append(kwargs["limit"])
+            return await orig_query_edges(*args, **kwargs)
+
+        monkeypatch.setattr(analytics_mod, "query_nodes_projected", _spy_nodes)
+        monkeypatch.setattr(analytics_mod, "query_session_edges", _spy_edges)
+
+        persisted = await GraphAnalyticsEngine.evaluate_and_persist(store, sess_a, page_size=2)
+        assert node_page_limits and all(lim == 2 for lim in node_page_limits)
+        assert len(node_page_limits) >= 6  # 5 nodes across Pass 1 & Pass 3 with page_size=2
+        assert edge_page_limits and all(lim == 2 for lim in edge_page_limits)
+
+        persisted_by_id = {row["node_id"]: row for row in persisted}
+        assert set(persisted_by_id.keys()) == set(expected.keys())
+        for nid, exp in expected.items():
+            assert persisted_by_id[nid]["confidence"] == pytest.approx(exp["confidence"])
+            assert bool(persisted_by_id[nid]["is_honeypot"]) is exp["is_honeypot"]
+            assert bool(persisted_by_id[nid]["is_tarpit"]) is exp["is_tarpit"]
+            assert persisted_by_id[nid]["indicators"] == exp["indicators"]
+
+        assert "multi_tool_corroborated" in persisted_by_id[svc_corr_id]["indicators"]
+        assert await store.list_node_beliefs(sess_b) == []
+    finally:
+        await store.close()

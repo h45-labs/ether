@@ -4,6 +4,7 @@ import json
 from collections import deque
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ether.graph.query import MAX_QUERY_LIMIT, query_nodes_projected, query_session_edges
 from ether.schemas import vocabulary as vocab
 
 
@@ -369,159 +370,252 @@ class GraphAnalyticsEngine:
                 ):
                     connect(src, tgt)
 
-        def address(row: Dict[str, Any], key: str) -> Optional[str]:
-            for field in ("data", "pik"):
-                value = row.get(field, row.get(field + "_json"))
-                if isinstance(value, str):
-                    try:
-                        value = json.loads(value)
-                    except ValueError:
-                        continue
-                if isinstance(value, dict) and isinstance(value.get(key), str) and value[key]:
-                    return str(value[key])
-            return None
+        def _address(row: Dict[str, Any], key: str) -> Optional[str]:
+            return self._extract_node_address(row, key)
 
         hosts_by_ip: Dict[str, Set[str]] = {}
         for node_id, node in self.nodes_by_id.items():
-            if node.get("schema_type") == vocab.HOST and (ip := address(node, "ip")):
+            if node.get("schema_type") == vocab.HOST and (ip := _address(node, "ip")):
                 hosts_by_ip.setdefault(ip, set()).add(node_id)
         for node_id, node in self.nodes_by_id.items():
             if node.get("schema_type") == vocab.SERVICE and node_id not in hosts_by_service:
-                if ip := address(node, "host_ip"):
+                if ip := _address(node, "host_ip"):
                     for host in hosts_by_ip.get(ip, set()):
                         connect(host, node_id)
 
         # 2. Evaluate each node
         for node_id, node in self.nodes_by_id.items():
-            schema_type = node.get("schema_type", "")
-            data_raw = node.get("data") if "data" in node else node.get("data_json", "{}")
-            try:
-                data = json.loads(data_raw) if isinstance(data_raw, str) else (data_raw or {})
-            except Exception:
-                data = {}
-
-            indicators: List[str] = []
-            is_honeypot = False
-            is_tarpit = False
-            base_confidence = 0.85
-
-            # Factor A: Check for host-level open port sprawl (Honeypot / Port Reflector)
-            if schema_type == vocab.HOST:
-                service_count = len(services_by_host.get(node_id, set()))
-                if service_count >= 100:
-                    is_honeypot = True
-                    indicators.append(f"excessive_open_ports:{service_count}")
-                    base_confidence = 0.05 if service_count >= 500 else 0.20
-
-            elif schema_type == vocab.SERVICE:
-                parent_hosts = hosts_by_service.get(node_id)
-                if parent_hosts:
-                    parent_svc_count = max(len(services_by_host[h]) for h in parent_hosts)
-                    if parent_svc_count >= 100:
-                        is_honeypot = True
-                        indicators.append(f"parent_host_port_sprawl:{parent_svc_count}")
-                        base_confidence = 0.05 if parent_svc_count >= 500 else 0.20
-
-                # Factor B: Banner signature matching
-                pik_raw = node.get("pik") if "pik" in node else node.get("pik_json", "{}")
-                try:
-                    pik_dict = json.loads(pik_raw) if isinstance(pik_raw, str) else (pik_raw or {})
-                except Exception:
-                    pik_dict = {}
-                data_str = (json.dumps(data) + " " + json.dumps(pik_dict)).lower()
-                for sig in self.HONEYPOT_SIGNATURES:
-                    if sig in data_str:
-                        is_honeypot = True
-                        indicators.append(f"honeypot_signature:{sig}")
-                        base_confidence = min(base_confidence, 0.15)
-                        break
-
-                # Factor B.2: Tarpit timing anomalies on service
-                latency = (
-                    data.get("latency_sec") or data.get("duration") or data.get("connect_time")
-                )
-                try:
-                    lat_val = float(latency) if latency is not None else 0.0
-                except (ValueError, TypeError):
-                    lat_val = 0.0
-                if lat_val >= 15.0 or data.get("is_tarpit") or "tarpit" in data_str:
-                    is_tarpit = True
-                    indicators.append("inline_delay_tarpit")
-                    base_confidence = min(base_confidence, 0.10)
-
-                # Factor C: Cross-tool corroboration
-                obs_count = node.get("observation_count", 1)
-                incoming_edges = self._rev_adj.get(node_id, [])
-                if obs_count > 1 or len(incoming_edges) >= 2:
-                    if not is_honeypot:
-                        base_confidence = min(1.0, base_confidence + 0.10)
-                        indicators.append("multi_tool_corroborated")
-                else:
-                    if not is_honeypot:
-                        base_confidence = 0.70
-
-            # Check for tarpit indicator if present in data
-            if data.get("is_tarpit"):
-                is_tarpit = True
-                indicators.append("inline_delay_tarpit")
-                base_confidence = 0.10
-
-            results[node_id] = {
-                "confidence": round(base_confidence, 2),
-                "is_honeypot": is_honeypot,
-                "is_tarpit": is_tarpit,
-                "indicators": indicators,
-            }
+            results[node_id] = self._evaluate_node_deception(
+                node_id=node_id,
+                node=node,
+                services_by_host=services_by_host,
+                hosts_by_service=hosts_by_service,
+                incoming_edge_count=len(self._rev_adj.get(node_id, [])),
+            )
 
         return results
 
+    @staticmethod
+    def _extract_node_address(row: Dict[str, Any], key: str) -> Optional[str]:
+        """Extract a non-empty string address field from parsed or JSON-encoded data/pik."""
+        for field in ("data", "pik"):
+            value = row.get(field, row.get(field + "_json"))
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    continue
+            if isinstance(value, dict) and isinstance(value.get(key), str) and value[key]:
+                return str(value[key])
+        return None
+
     @classmethod
-    async def evaluate_and_persist(cls, store: Any, session_id: str) -> List[Dict[str, Any]]:
-        """Load projected session graph columns from store, evaluate deception, and persist into node_beliefs."""
+    def _evaluate_node_deception(
+        cls,
+        *,
+        node_id: str,
+        node: Dict[str, Any],
+        services_by_host: Dict[str, Set[str]],
+        hosts_by_service: Dict[str, Set[str]],
+        incoming_edge_count: int,
+    ) -> Dict[str, Any]:
+        """Evaluate deception and confidence indicators for a single projected node."""
+        schema_type = node.get("schema_type", "")
+        data_raw = node.get("data") if "data" in node else node.get("data_json", "{}")
+        try:
+            data = json.loads(data_raw) if isinstance(data_raw, str) else (data_raw or {})
+        except Exception:
+            data = {}
+
+        indicators: List[str] = []
+        is_honeypot = False
+        is_tarpit = False
+        base_confidence = 0.85
+
+        # Factor A: Check for host-level open port sprawl (Honeypot / Port Reflector)
+        if schema_type == vocab.HOST:
+            service_count = len(services_by_host.get(node_id, set()))
+            if service_count >= 100:
+                is_honeypot = True
+                indicators.append(f"excessive_open_ports:{service_count}")
+                base_confidence = 0.05 if service_count >= 500 else 0.20
+
+        elif schema_type == vocab.SERVICE:
+            parent_hosts = hosts_by_service.get(node_id)
+            if parent_hosts:
+                parent_svc_count = max(len(services_by_host[h]) for h in parent_hosts)
+                if parent_svc_count >= 100:
+                    is_honeypot = True
+                    indicators.append(f"parent_host_port_sprawl:{parent_svc_count}")
+                    base_confidence = 0.05 if parent_svc_count >= 500 else 0.20
+
+            # Factor B: Banner signature matching
+            pik_raw = node.get("pik") if "pik" in node else node.get("pik_json", "{}")
+            try:
+                pik_dict = json.loads(pik_raw) if isinstance(pik_raw, str) else (pik_raw or {})
+            except Exception:
+                pik_dict = {}
+            data_str = (json.dumps(data) + " " + json.dumps(pik_dict)).lower()
+            for sig in cls.HONEYPOT_SIGNATURES:
+                if sig in data_str:
+                    is_honeypot = True
+                    indicators.append(f"honeypot_signature:{sig}")
+                    base_confidence = min(base_confidence, 0.15)
+                    break
+
+            # Factor B.2: Tarpit timing anomalies on service
+            latency = data.get("latency_sec") or data.get("duration") or data.get("connect_time")
+            try:
+                lat_val = float(latency) if latency is not None else 0.0
+            except (ValueError, TypeError):
+                lat_val = 0.0
+            if lat_val >= 15.0 or data.get("is_tarpit") or "tarpit" in data_str:
+                is_tarpit = True
+                indicators.append("inline_delay_tarpit")
+                base_confidence = min(base_confidence, 0.10)
+
+            # Factor C: Cross-tool corroboration
+            obs_count = node.get("observation_count", 1)
+            if obs_count > 1 or incoming_edge_count >= 2:
+                if not is_honeypot:
+                    base_confidence = min(1.0, base_confidence + 0.10)
+                    indicators.append("multi_tool_corroborated")
+            else:
+                if not is_honeypot:
+                    base_confidence = 0.70
+
+        # Check for tarpit indicator if present in data
+        if data.get("is_tarpit"):
+            is_tarpit = True
+            indicators.append("inline_delay_tarpit")
+            base_confidence = 0.10
+
+        return {
+            "confidence": round(base_confidence, 2),
+            "is_honeypot": is_honeypot,
+            "is_tarpit": is_tarpit,
+            "indicators": indicators,
+        }
+
+    @classmethod
+    async def evaluate_and_persist(
+        cls,
+        store: Any,
+        session_id: str,
+        *,
+        page_size: int = MAX_QUERY_LIMIT,
+    ) -> List[Dict[str, Any]]:
+        """Evaluate deception via bounded paginated SQL queries and persist into node_beliefs."""
+        decode_data = getattr(store, "decode_node_data", None)
+        services_by_host: Dict[str, Set[str]] = {}
+        hosts_by_service: Dict[str, Set[str]] = {}
+        all_node_ids: Set[str] = set()
+        service_ids: Set[str] = set()
+        hosts_by_ip: Dict[str, Set[str]] = {}
+        service_host_ips: Dict[str, str] = {}
+        incoming_counts: Dict[str, int] = {}
+
+        def connect(host: str, service: str) -> None:
+            services_by_host.setdefault(host, set()).add(service)
+            hosts_by_service.setdefault(service, set()).add(host)
+
+        belief_rows: List[Dict[str, Any]] = []
+
         async with store.read_snapshot() as db:
-            async with db.execute(
-                "SELECT id, schema_type, pik_json, data_json, observation_count FROM nodes WHERE session_id = ?",
-                (session_id,),
-            ) as cur:
-                node_rows = await cur.fetchall()
-            nodes = [
-                {
-                    "id": r[0],
-                    "schema_type": r[1],
-                    "pik_json": r[2],
-                    "data_json": r[3],
-                    "observation_count": r[4],
-                }
-                for r in node_rows
-            ]
-            async with db.execute(
-                "SELECT source_id, target_id, relation_type FROM edges WHERE session_id = ?",
-                (session_id,),
-            ) as cur:
-                edge_rows = await cur.fetchall()
-            edges = [
-                {
-                    "source_id": r[0],
-                    "target_id": r[1],
-                    "relation_type": r[2],
-                }
-                for r in edge_rows
-            ]
+            # Pass 1: Bounded paginated node scan for topology/IP fallback indices.
+            offset = 0
+            while True:
+                node_page = await query_nodes_projected(
+                    db,
+                    session_id=session_id,
+                    projection=("id", "schema_type", "pik", "data"),
+                    order_by=(("id", "ASC"),),
+                    limit=page_size,
+                    offset=offset,
+                    include_stale=True,
+                    decode_data=decode_data,
+                )
+                for node in node_page:
+                    nid = node["id"]
+                    all_node_ids.add(nid)
+                    schema_type = node.get("schema_type", "")
+                    if schema_type == vocab.HOST:
+                        if ip := cls._extract_node_address(node, "ip"):
+                            hosts_by_ip.setdefault(ip, set()).add(nid)
+                    elif schema_type == vocab.SERVICE:
+                        service_ids.add(nid)
+                        if host_ip := cls._extract_node_address(node, "host_ip"):
+                            service_host_ips[nid] = host_ip
+                if len(node_page) < page_size:
+                    break
+                offset += len(node_page)
 
-        engine = cls(nodes, edges)
-        beliefs = engine.evaluate_deception()
+            # Pass 2: Bounded paginated edge scan for service relations and corroboration counts.
+            offset = 0
+            while True:
+                edge_page = await query_session_edges(
+                    db,
+                    session_id=session_id,
+                    limit=page_size,
+                    offset=offset,
+                )
+                for edge in edge_page:
+                    src = edge.get("source_id")
+                    tgt = edge.get("target_id")
+                    if (
+                        edge.get("relation_type") in vocab.SERVICE_RELATIONS
+                        and src
+                        and tgt in service_ids
+                    ):
+                        connect(src, tgt)
+                    if tgt in service_ids and src in all_node_ids:
+                        incoming_counts[tgt] = incoming_counts.get(tgt, 0) + 1
+                if len(edge_page) < page_size:
+                    break
+                offset += len(edge_page)
 
-        belief_rows = [
-            {
-                "node_id": node_id,
-                "confidence": b["confidence"],
-                "is_honeypot": 1 if b["is_honeypot"] else 0,
-                "is_tarpit": 1 if b["is_tarpit"] else 0,
-                "indicators": b["indicators"],
-            }
-            for node_id, b in beliefs.items()
-        ]
-        await store.upsert_node_beliefs_batch(session_id, belief_rows)
+            for svc_id, host_ip in service_host_ips.items():
+                if svc_id not in hosts_by_service:
+                    for host_id in hosts_by_ip.get(host_ip, set()):
+                        connect(host_id, svc_id)
+
+            # Pass 3: Bounded paginated node evaluation.
+            offset = 0
+            while True:
+                eval_page = await query_nodes_projected(
+                    db,
+                    session_id=session_id,
+                    projection=("id", "schema_type", "pik", "data", "observation_count"),
+                    order_by=(("id", "ASC"),),
+                    limit=page_size,
+                    offset=offset,
+                    include_stale=True,
+                    decode_data=decode_data,
+                )
+                for node in eval_page:
+                    nid = node["id"]
+                    b = cls._evaluate_node_deception(
+                        node_id=nid,
+                        node=node,
+                        services_by_host=services_by_host,
+                        hosts_by_service=hosts_by_service,
+                        incoming_edge_count=incoming_counts.get(nid, 0),
+                    )
+                    belief_rows.append(
+                        {
+                            "node_id": nid,
+                            "confidence": b["confidence"],
+                            "is_honeypot": 1 if b["is_honeypot"] else 0,
+                            "is_tarpit": 1 if b["is_tarpit"] else 0,
+                            "indicators": b["indicators"],
+                        }
+                    )
+                if len(eval_page) < page_size:
+                    break
+                offset += len(eval_page)
+
+        for idx in range(0, len(belief_rows), page_size):
+            await store.upsert_node_beliefs_batch(session_id, belief_rows[idx : idx + page_size])
 
         return await store.list_node_beliefs(session_id)
 
