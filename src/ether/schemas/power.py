@@ -283,6 +283,9 @@ class PermissionGrant(BaseModel):
     allowed_destinations: Optional[FrozenSet[str]] = None
     allowed_paths: Optional[FrozenSet[str]] = None
     max_timeout_seconds: Optional[float] = None
+    max_requests_per_session: Optional[int] = None
+    max_concurrent_jobs: Optional[int] = None
+    max_output_bytes: Optional[int] = None
     allow_shell: bool = False
     allow_unrestricted_mode: bool = False
 
@@ -298,6 +301,32 @@ class PermissionGrant(BaseModel):
             if b is None:
                 return a
             return a & b
+
+        def _intersect_opt_paths(
+            a: Optional[FrozenSet[str]], b: Optional[FrozenSet[str]]
+        ) -> Optional[FrozenSet[str]]:
+            if a is None:
+                return b
+            if b is None:
+                return a
+            if not a or not b:
+                return frozenset()
+            from pathlib import Path
+
+            left_paths = [(raw, Path(raw).resolve(strict=False)) for raw in a]
+            right_paths = [(raw, Path(raw).resolve(strict=False)) for raw in b]
+            narrowed: set[str] = set()
+            for raw_l, res_l in left_paths:
+                for raw_r, res_r in right_paths:
+                    if res_l == res_r or res_r in res_l.parents:
+                        narrowed.add(raw_l)
+                    elif res_l in res_r.parents:
+                        narrowed.add(raw_r)
+            return frozenset(narrowed)
+
+        def _intersect_min_int(a: Optional[int], b: Optional[int]) -> Optional[int]:
+            vals = [v for v in (a, b) if v is not None]
+            return min(vals) if vals else None
 
         if self.allowed_cidrs and other.allowed_cidrs:
             left = [ipaddress.ip_network(c, strict=False) for c in self.allowed_cidrs]
@@ -330,8 +359,15 @@ class PermissionGrant(BaseModel):
             allowed_destinations=_intersect_opt_set(
                 self.allowed_destinations, other.allowed_destinations
             ),
-            allowed_paths=_intersect_opt_set(self.allowed_paths, other.allowed_paths),
+            allowed_paths=_intersect_opt_paths(self.allowed_paths, other.allowed_paths),
             max_timeout_seconds=max_timeout,
+            max_requests_per_session=_intersect_min_int(
+                self.max_requests_per_session, other.max_requests_per_session
+            ),
+            max_concurrent_jobs=_intersect_min_int(
+                self.max_concurrent_jobs, other.max_concurrent_jobs
+            ),
+            max_output_bytes=_intersect_min_int(self.max_output_bytes, other.max_output_bytes),
             allow_shell=self.allow_shell and other.allow_shell,
             allow_unrestricted_mode=self.allow_unrestricted_mode and other.allow_unrestricted_mode,
         )
