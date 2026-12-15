@@ -12,7 +12,7 @@ try:
 except ImportError:
     sqlite_vec = None
 
-from ether.common.embeddings import get_embedding_engine
+from ether.common.embeddings import VectorEmbeddingEngine, create_embedding_engine
 from ether.schemas.base import BaseFinding
 
 logger = logging.getLogger("ether.graph.vector_index")
@@ -21,8 +21,11 @@ logger = logging.getLogger("ether.graph.vector_index")
 class VectorIndex:
     """Encapsulates vector embeddings, sqlite-vec virtual table management, and semantic retrieval."""
 
-    def __init__(self) -> None:
+    def __init__(self, embedding_engine: Optional[VectorEmbeddingEngine] = None) -> None:
         self.sqlite_vec_available: bool = sqlite_vec is not None
+        self.embedding_engine: VectorEmbeddingEngine = (
+            embedding_engine if embedding_engine is not None else create_embedding_engine()
+        )
 
     async def load_extension(self, conn: aiosqlite.Connection) -> None:
         """Attempt to load sqlite-vec extension into the connection if available."""
@@ -54,7 +57,7 @@ class VectorIndex:
         if not self.sqlite_vec_available or sqlite_vec is None or not node_texts:
             return
 
-        engine = get_embedding_engine()
+        engine = self.embedding_engine
         vector_params: List[Tuple[str, str, str, bytes]] = []
         seen: set[str] = set()
 
@@ -87,7 +90,7 @@ class VectorIndex:
         if not findings or not self.sqlite_vec_available or sqlite_vec is None:
             return 0
 
-        engine = get_embedding_engine()
+        engine = self.embedding_engine
         vector_params: List[Tuple[str, str, str, bytes]] = []
         seen = set()
 
@@ -156,7 +159,7 @@ class VectorIndex:
         ):
             return []
 
-        engine = get_embedding_engine()
+        engine = self.embedding_engine
         query_vec = engine.embed_text(query)
         serialized_query = sqlite_vec.serialize_float32(query_vec)
         k_candidates = max(limit * 5, 50) if (schema_type or not include_stale) else limit

@@ -3,12 +3,18 @@
 import shutil
 from typing import Any
 
-from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
-from ether.cli.formatters import print_error, print_json, print_table
+from ether.cli.context import EXIT_MISSING_DEP, EXIT_SUCCESS, EXIT_USAGE_ERROR, CliContext
+from ether.cli.output import (
+    context_modes,
+    emit_error_response,
+    emit_success_response,
+    emit_table,
+)
 
 
 def handle_tool_list(args: Any, context: CliContext) -> int:
     """List all available tool adapters in ToolRegistry."""
+    is_json, is_quiet = context_modes(context)
     registry = context.get_registry()
     if hasattr(registry, "list_tool_summaries"):
         entries = registry.list_tool_summaries()
@@ -33,8 +39,13 @@ def handle_tool_list(args: Any, context: CliContext) -> int:
                 }
             )
 
-    if context.is_json:
-        print_json(entries)
+    if is_json:
+        emit_success_response(
+            {"total": len(entries), "tools": entries},
+            status="ok" if entries else "empty",
+            is_json=True,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     headers = ["TOOL", "TIER", "BINARY", "INSTALLED", "CATEGORY", "DESCRIPTION"]
@@ -55,12 +66,13 @@ def handle_tool_list(args: Any, context: CliContext) -> int:
             ]
         )
 
-    print_table(headers, rows)
+    emit_table(headers, rows, is_json=False, is_quiet=is_quiet)
     return EXIT_SUCCESS
 
 
 def handle_tool_search(args: Any, context: CliContext) -> int:
     """Search registered tools by keyword, accepted schema, or produced schema."""
+    is_json, is_quiet = context_modes(context)
     registry = context.get_registry()
     matches = registry.search_tools(
         query=getattr(args, "query", None),
@@ -69,8 +81,13 @@ def handle_tool_search(args: Any, context: CliContext) -> int:
         include_profiles=True,
     )
 
-    if context.is_json:
-        print_json(matches)
+    if is_json:
+        emit_success_response(
+            {"total": len(matches), "tools": matches},
+            status="ok" if matches else "empty",
+            is_json=True,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     headers = ["TOOL", "TIER", "INSTALLED", "PROFILES", "SUMMARY"]
@@ -90,22 +107,42 @@ def handle_tool_search(args: Any, context: CliContext) -> int:
             ]
         )
 
-    print_table(headers, rows)
+    emit_table(headers, rows, is_json=False, is_quiet=is_quiet)
     return EXIT_SUCCESS
 
 
 def handle_tool_info(args: Any, context: CliContext) -> int:
     """Display detailed manifest and capabilities for a specific tool."""
+    is_json, is_quiet = context_modes(context)
     tool_name = getattr(args, "name", None)
     if not tool_name:
-        print_error("Tool name is required.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="Tool name is required.",
+            next_step="Provide a tool name: ether tool info <name>.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+        return EXIT_USAGE_ERROR
 
     registry = context.get_registry()
     data = registry.get_tool(tool_name)
     if not data or not data.get("manifest"):
-        print_error(f"Tool '{tool_name}' not found.")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="BINARY_MISSING",
+            error="ToolNotFound",
+            phase="input",
+            message=f"Tool '{tool_name}' not found.",
+            next_step="Check registered tools via 'ether tool list' or 'ether tool search'.",
+            exit_code=EXIT_MISSING_DEP,
+            is_json=is_json,
+            is_quiet=is_quiet,
+            extra={"tool_name": tool_name},
+        )
+        return EXIT_MISSING_DEP
 
     manifest = data["manifest"]
     meta = getattr(manifest, "meta", None)
@@ -146,30 +183,31 @@ def handle_tool_info(args: Any, context: CliContext) -> int:
         "target_guidance": get_tool_target_guidance(tool_name),
     }
 
-    if context.is_json:
-        print_json(info)
+    if tier == "coroutine":
+        exec_line = f"Execution:   Native Async Coroutine ({'Ready' if is_installed else 'Dependencies missing'})"
     else:
-        print(f"Tool:        {info['name']}")
-        print(f"Tier:        {info['tier']}")
-        if tier == "coroutine":
-            print(
-                f"Execution:   Native Async Coroutine ({'Ready' if is_installed else 'Dependencies missing'})"
-            )
-        else:
-            print(
-                f"Binary:      {info['binary']} ({'Installed: ' + str(bin_path) if bin_path else 'NOT FOUND'})"
-            )
-        print(f"Category:    {info['category']}")
-        print(f"Description: {info['description']}")
-        print(f"Input:       {', '.join(info['input_accepts']) or 'None'}")
-        print(f"Output:      {', '.join(info['output_emits']) or 'None'}")
+        exec_line = f"Binary:      {info['binary']} ({'Installed: ' + str(bin_path) if bin_path else 'NOT FOUND'})"
 
+    human_lines = [
+        f"Tool:        {info['name']}",
+        f"Tier:        {info['tier']}",
+        exec_line,
+        f"Category:    {info['category']}",
+        f"Description: {info['description']}",
+        f"Input:       {', '.join(info['input_accepts']) or 'None'}",
+        f"Output:      {', '.join(info['output_emits']) or 'None'}",
+    ]
+    emit_success_response(
+        info,
+        human_text="\n".join(human_lines),
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
 def handle_tool_preview(args: Any) -> int:
     """Read config without constructing a context, store, registry or execution session."""
-    from ether.cli.output import emit_error_response
     from ether.config import EtherSettings
     from ether.registry.discovery import preview_operation
 
@@ -205,16 +243,21 @@ def handle_tool_preview(args: Any) -> int:
         )
         return 2
 
-    if as_json:
-        print_json(result)
-    elif not is_quiet:
-        print(f"{result['name']} — {result['summary']}")
-        print("Configured policy", result["policy"])
-        print("Input schema", result["input_schema"] or "missing")
-        print("Accepts", ", ".join(result["accepts"]) or "unspecified")
-        print("Produces", ", ".join(result["produces"]) or "unspecified")
-        print("Missing requirements", ", ".join(result["missing"]) or "none")
-        print("Execution tier", result["constraints"]["tier"])
-        print("Default timeout (seconds)", result["constraints"]["default_timeout_seconds"])
-        print("Unverified checks", ", ".join(result["checks"]))
+    human_lines = [
+        f"{result['name']} — {result['summary']}",
+        f"Configured policy {result['policy']}",
+        f"Input schema {result['input_schema'] or 'missing'}",
+        f"Accepts {', '.join(result['accepts']) or 'unspecified'}",
+        f"Produces {', '.join(result['produces']) or 'unspecified'}",
+        f"Missing requirements {', '.join(result['missing']) or 'none'}",
+        f"Execution tier {result['constraints']['tier']}",
+        f"Default timeout (seconds) {result['constraints']['default_timeout_seconds']}",
+        f"Unverified checks {', '.join(result['checks'])}",
+    ]
+    emit_success_response(
+        result,
+        human_text="\n".join(human_lines),
+        is_json=as_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS

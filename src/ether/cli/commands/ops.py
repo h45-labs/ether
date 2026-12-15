@@ -11,8 +11,14 @@ from typing import Any, Dict, List
 
 from ether import paths
 from ether.cli.commands.graph import _mask_credential_node
-from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
-from ether.cli.formatters import print_error, print_json, print_table
+from ether.cli.context import EXIT_SUCCESS, EXIT_USAGE_ERROR, CliContext
+from ether.cli.output import (
+    context_modes,
+    emit_error_response,
+    emit_info,
+    emit_success_response,
+    emit_table,
+)
 from ether.common.secure_memory import sanitize_text_secrets
 from ether.graph.crypto import CryptoEngine
 from ether.graph.query import (
@@ -67,78 +73,102 @@ async def handle_status(args: Any, context: CliContext) -> int:
         "recent_actions": len(events),
     }
 
-    if context.is_json:
-        print_json(summary)
-        return EXIT_SUCCESS
-
-    print(
+    is_json, is_quiet = context_modes(context)
+    lines = [
         f"Session: {summary['session_id']} ({summary['session_name']}) "
-        f"[{summary['status'].upper()} | policy={summary['policy']}]"
-    )
-    print(
+        f"[{summary['status'].upper()} | policy={summary['policy']}]",
         f"Graph:   {summary['total_nodes']} nodes, {summary['total_edges']} edges | "
-        f"Active jobs: {summary['active_jobs']} | Recent actions: {summary['recent_actions']}"
-    )
+        f"Active jobs: {summary['active_jobs']} | Recent actions: {summary['recent_actions']}",
+    ]
     if by_type:
-        print("\nNodes by type:")
+        lines.append("\nNodes by type:")
         for stype, cnt in sorted(by_type.items()):
-            print(f"  - {stype}: {cnt}")
+            lines.append(f"  - {stype}: {cnt}")
     if sev_counts:
-        print("\nVulnerabilities by severity:")
+        lines.append("\nVulnerabilities by severity:")
         for sev, cnt in sorted(sev_counts.items()):
-            print(f"  - {sev}: {cnt}")
+            lines.append(f"  - {sev}: {cnt}")
+
+    emit_success_response(
+        summary,
+        human_text="\n".join(lines),
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
 async def handle_ps(args: Any, context: CliContext) -> int:
     """List running and recent actions in the active or specified session."""
+    is_json, is_quiet = context_modes(context)
     limit = int(getattr(args, "limit", 25))
 
     async with context.open_session(args) as (store, session_id):
         actions = await store.timeline.query_recent_actions(session_id, limit)
 
-    if context.is_json:
-        print_json({"session_id": session_id, "total": len(actions), "actions": actions})
+    if is_json:
+        emit_success_response(
+            {"session_id": session_id, "total": len(actions), "actions": actions},
+            status="ok" if actions else "empty",
+            is_json=True,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
     if not actions:
-        print(f"No recorded actions for session '{session_id}'.")
+        emit_info(
+            f"No recorded actions for session '{session_id}'.",
+            is_json=False,
+            is_quiet=is_quiet,
+        )
         return EXIT_SUCCESS
 
-    print_table(
+    emit_table(
         ["ACTION ID", "TOOL", "STATUS", "TIMESTAMP"],
         [
             [action["action_id"], action["tool_name"], action["status"], action["timestamp"]]
             for action in actions
         ],
+        is_json=False,
+        is_quiet=is_quiet,
     )
     return EXIT_SUCCESS
 
 
 async def handle_kill(args: Any, context: CliContext) -> int:
     """Mark a running or orphaned action as aborted/closed."""
+    is_json, is_quiet = context_modes(context)
     action_id = getattr(args, "action_id", None)
     if not action_id:
-        print_error("action_id is required. Usage: ether kill <action_id>")
-        return EXIT_RUNTIME_ERROR
+        emit_error_response(
+            code="INVALID_ARGUMENT",
+            error="UsageError",
+            phase="input",
+            message="action_id is required. Usage: ether kill <action_id>",
+            next_step="Provide an action_id to mark closed/aborted.",
+            exit_code=EXIT_USAGE_ERROR,
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+        return EXIT_USAGE_ERROR
 
     async with context.open_session(args) as (store, session_id):
         await store.timeline.mark_event_closed(action_id, session_id=session_id)
         compiler = GraphTelemetryCompiler(store, session_id)
         diff = await compiler.compute_graph_diff(action_id=action_id)
 
-    if context.is_json:
-        print_json(
-            {
-                "action_id": action_id,
-                "session_id": session_id,
-                "aborted": True,
-                "diff": diff,
-                "findings_count": diff.get("total_delta_count", 0),
-            }
-        )
-    else:
-        print(f"[+] Marked action '{action_id}' closed/aborted in session '{session_id}'.")
+    emit_success_response(
+        {
+            "action_id": action_id,
+            "session_id": session_id,
+            "aborted": True,
+            "diff": diff,
+            "findings_count": diff.get("total_delta_count", 0),
+        },
+        human_text=f"[+] Marked action '{action_id}' closed/aborted in session '{session_id}'.",
+        is_json=is_json,
+        is_quiet=is_quiet,
+    )
     return EXIT_SUCCESS
 
 
@@ -243,16 +273,24 @@ async def handle_report(args: Any, context: CliContext) -> int:
             lines.append("")
         rendered = "\n".join(lines)
 
+    is_json, is_quiet = context_modes(context)
     if out_path:
         abs_out = os.path.abspath(os.path.expanduser(out_path))
         paths.atomic_create_file(abs_out, rendered + "\n")
-        if context.is_json:
-            print_json({"session_id": session_id, "output": abs_out, "format": fmt})
-        else:
-            print(f"[+] Report written to {abs_out}")
-    elif context.is_json or fmt == "json":
-        print(rendered)
+        emit_success_response(
+            {"session_id": session_id, "output": abs_out, "format": fmt},
+            human_text=f"[+] Report written to {abs_out}",
+            is_json=is_json,
+            is_quiet=is_quiet,
+        )
+    elif is_json or fmt == "json":
+        emit_success_response(
+            payload,
+            human_text=rendered,
+            is_json=True,
+            is_quiet=is_quiet,
+        )
     else:
-        print(rendered)
+        emit_info(rendered, is_json=False, is_quiet=is_quiet)
 
     return EXIT_SUCCESS

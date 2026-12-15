@@ -162,10 +162,12 @@ async def test_graph_list_nodes_full_64_char_node_id_in_json(tmp_path):
 
     stdout_text = out_buf.getvalue()
     parsed = json.loads(stdout_text)
-    assert isinstance(parsed, list)
-    assert len(parsed) >= 1
+    assert parsed["is_error"] is False
+    assert parsed["status"] == "ok"
+    assert isinstance(parsed["nodes"], list)
+    assert len(parsed["nodes"]) >= 1
 
-    node = next(n for n in parsed if n["schema_type"] == "network.host")
+    node = next(n for n in parsed["nodes"] if n["schema_type"] == "network.host")
     assert node["id"] == expected_full_id
     assert len(node["id"]) == 64, "Node ID in JSON output must be full 64-character SHA-256 hash"
     await store.close()
@@ -213,7 +215,9 @@ async def test_session_commands_json_symmetry(tmp_path):
         assert ret == 0
 
     list_data = json.loads(out_buf2.getvalue())
-    assert any(s["id"] == sess_id for s in list_data)
+    assert list_data["is_error"] is False
+    assert list_data["status"] == "ok"
+    assert any(s["id"] == sess_id for s in list_data["sessions"])
     await store.close()
 
 

@@ -166,6 +166,7 @@ class GraphStore:
         crypto_engine: Optional[Any] = None,
         sqlcipher_enabled: bool = False,
         settings: Optional[Any] = None,
+        embedding_engine: Optional[Any] = None,
     ):
         self.db_path = db_path
         self._settings = settings
@@ -192,7 +193,7 @@ class GraphStore:
             batch_window_seconds=batch_win,
             max_batch_size=max_batch,
         )
-        self.vector_index = VectorIndex()
+        self.vector_index = VectorIndex(embedding_engine=embedding_engine)
         self.fts_index = FtsIndex()
         self.search_engine = GraphSearchEngine(self.fts_index, self.vector_index)
         self._read_pool: List[aiosqlite.Connection] = []
@@ -693,8 +694,28 @@ class GraphStore:
 
         await self._run_write(_op, session_id=session_id, enforce_open=False)
 
-    async def close_session(self, session_id: str, private_key: Optional[bytes] = None) -> None:
+    async def close_session(
+        self,
+        session_id: str,
+        private_key: Optional[bytes] = None,
+        *,
+        gateway: Optional[Any] = None,
+        caller: Optional[Any] = None,
+        session_grant: Optional[Any] = None,
+        request_grant: Optional[Any] = None,
+    ) -> None:
         """Atomically seal session via two-phase SessionSealer and mark CLOSED."""
+        if gateway is not None:
+            from ether.schemas.power import Capability
+
+            await gateway.authorize_operation(
+                caller=caller,
+                operation=Capability.SEAL,
+                session_id=session_id,
+                session_grant=session_grant,
+                request_grant=request_grant,
+            )
+
         from ether.common.session_sealer import SessionSealer
 
         data_dir = getattr(getattr(self._settings, "paths", None), "data_dir", None)

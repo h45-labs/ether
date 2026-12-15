@@ -12,7 +12,7 @@ import aiosqlite
 import pytest
 
 from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS
-from ether.cli.router import main
+from ether.cli.router import async_main, main
 from ether.graph.store import GraphStore
 from ether.schemas.credential import CredentialFound
 from ether.schemas.network import NetworkHost, NetworkService
@@ -54,7 +54,7 @@ async def test_cli_graph_views_use_one_committed_view(tmp_path, monkeypatch, cap
     argv = [*command, session_id, "--data-dir", str(tmp_path), "--db", db_path, "--json"]
     with monkeypatch.context() as patch:
         patch.setattr(aiosqlite.Cursor, "fetchall", commit_service_after_node_read)
-        assert main(argv) == EXIT_SUCCESS
+        assert await async_main(argv) == EXIT_SUCCESS
     during = json.loads(capsys.readouterr().out)
     assert committed
     assert [node["id"] for node in during["nodes"]] == [host_id]
@@ -62,7 +62,7 @@ async def test_cli_graph_views_use_one_committed_view(tmp_path, monkeypatch, cap
     assert during["edges"] == []
     assert during["total_edges"] == 0
 
-    assert main(argv) == EXIT_SUCCESS
+    assert await async_main(argv) == EXIT_SUCCESS
     after = json.loads(capsys.readouterr().out)
     assert after["total_nodes"] == 2
     assert after["total_edges"] == 1
@@ -94,7 +94,7 @@ async def test_cli_graph_views_preserve_filters_masking_and_formats(tmp_path, ca
     selection = [session_id, "--data-dir", str(tmp_path), "--db", db_path]
     for command in (["graph", "tree"], ["report"]):
         argv = [*command, *selection]
-        assert main([*argv, "--json"]) == EXIT_SUCCESS
+        assert await async_main([*argv, "--json"]) == EXIT_SUCCESS
         masked = capsys.readouterr().out
         assert secret not in masked
         payload = json.loads(masked)
@@ -106,28 +106,30 @@ async def test_cli_graph_views_preserve_filters_masking_and_formats(tmp_path, ca
         credential = next(node for node in payload["nodes"] if node["id"] == credential_id)
         assert credential["data"]["password"] == "********"
 
-        assert main([*argv, "--json", "--unmask"]) == EXIT_SUCCESS
+        assert await async_main([*argv, "--json", "--unmask"]) == EXIT_SUCCESS
         unmasked = json.loads(capsys.readouterr().out)
         credential = next(node for node in unmasked["nodes"] if node["id"] == credential_id)
         assert credential["data"]["password"] == secret
 
-    assert main(["graph", "tree", *selection, "--include-stale", "--json"]) == EXIT_SUCCESS
+    assert (
+        await async_main(["graph", "tree", *selection, "--include-stale", "--json"]) == EXIT_SUCCESS
+    )
     tree = json.loads(capsys.readouterr().out)
     assert tree["total_nodes"] == 3
     assert tree["total_edges"] == 1
     assert stale_id in {node["id"] for node in tree["nodes"]}
 
-    assert main(["graph", "tree", *selection, "--include-stale"]) == EXIT_SUCCESS
+    assert await async_main(["graph", "tree", *selection, "--include-stale"]) == EXIT_SUCCESS
     tree_text = capsys.readouterr().out
     assert f"Session {session_id} (3 nodes, 1 edges)" in tree_text
     assert "└── [related] network.service" in tree_text
 
-    assert main(["report", *selection, "--format", "json"]) == EXIT_SUCCESS
+    assert await async_main(["report", *selection, "--format", "json"]) == EXIT_SUCCESS
     report = json.loads(capsys.readouterr().out)
     assert report["session_name"] == "Selected graph"
     assert report["status"] == "active"
 
-    assert main(["report", *selection]) == EXIT_SUCCESS
+    assert await async_main(["report", *selection]) == EXIT_SUCCESS
     report_md = capsys.readouterr().out
     assert report_md.startswith("# Ether Engagement Report — Selected graph\n")
     assert "- **Status:** `active`" in report_md
@@ -156,13 +158,13 @@ async def test_cli_ps_lists_recent_actions_before_applying_limit(tmp_path, capsy
         await store.close()
 
     argv = ["ps", "-s", session_id, "--data-dir", str(tmp_path), "--db", db_path, "--limit", "1"]
-    assert main(argv) == EXIT_SUCCESS
+    assert await async_main(argv) == EXIT_SUCCESS
     table = capsys.readouterr().out
     assert str(new_action.action_id) in table
     assert "diagnostic-tool" in table and "failed" in table
     assert "old-tool" not in table
 
-    assert main([*argv, "--json"]) == EXIT_SUCCESS
+    assert await async_main([*argv, "--json"]) == EXIT_SUCCESS
     result = json.loads(capsys.readouterr().out)
     assert result["session_id"] == session_id
     assert result["total"] == 1
@@ -193,7 +195,7 @@ async def test_cli_markdown_report_includes_finding_details_and_edges(tmp_path, 
         await store.close()
 
     assert (
-        main(
+        await async_main(
             [
                 "report",
                 "-s",
@@ -266,7 +268,7 @@ def version(name):
 
 sys.path.insert(0, 'src')
 with patch('importlib.metadata.version', version):
-    from ether.cli.router import main
+    from ether.cli.router import async_main, main
     main(['--version'])
 """,
         ],
@@ -315,7 +317,11 @@ def test_cli_tool_list_and_info(capsys):
     code = main(["tool", "list", "--json"])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    tools = json.loads(captured.out)
+    tools_payload = json.loads(captured.out)
+    assert tools_payload["is_error"] is False
+    assert tools_payload["status"] == "ok"
+    assert tools_payload["exit_code"] == EXIT_SUCCESS
+    tools = tools_payload["tools"]
     assert isinstance(tools, list)
     assert any(t["name"] == "nmap" and t.get("tier") == "subprocess" for t in tools)
 
@@ -324,6 +330,8 @@ def test_cli_tool_list_and_info(capsys):
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     info = json.loads(captured.out)
+    assert info["is_error"] is False
+    assert info["status"] == "ok"
     assert info["name"] == "nmap"
     assert info["binary"] == "nmap"
     assert info["tier"] == "subprocess"
@@ -335,7 +343,7 @@ async def test_cli_session_and_graph_commands(tmp_path, capsys):
     db_file = str(tmp_path / "session_cli.db")
 
     # 1. Create Session
-    code = main(["session", "create", "CliInvestigation", "--db", db_file, "--json"])
+    code = await async_main(["session", "create", "CliInvestigation", "--db", db_file, "--json"])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     sess_data = json.loads(captured.out)
@@ -343,10 +351,12 @@ async def test_cli_session_and_graph_commands(tmp_path, capsys):
     assert sess_id is not None
 
     # 2. List Sessions
-    code = main(["session", "list", "--db", db_file, "--json"])
+    code = await async_main(["session", "list", "--db", db_file, "--json"])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    sessions = json.loads(captured.out)
+    sessions_payload = json.loads(captured.out)
+    assert sessions_payload["is_error"] is False
+    sessions = sessions_payload["sessions"]
     assert any(s["id"] == sess_id for s in sessions)
 
     # 3. Insert a finding node directly to verify graph query & export
@@ -357,16 +367,18 @@ async def test_cli_session_and_graph_commands(tmp_path, capsys):
     await store.close()
 
     # 4. List Nodes
-    code = main(["graph", "list-nodes", sess_id, "--db", db_file, "--json"])
+    code = await async_main(["graph", "list-nodes", sess_id, "--db", db_file, "--json"])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes = json.loads(captured.out)
+    nodes_payload = json.loads(captured.out)
+    assert nodes_payload["is_error"] is False
+    nodes = nodes_payload["nodes"]
     assert len(nodes) >= 1
     assert any(n["pik"].get("ip") == "10.10.10.10" for n in nodes)
 
     # 5. Export Graph
     export_json = str(tmp_path / "export.json")
-    code = main(["graph", "export", sess_id, "-o", export_json, "--db", db_file])
+    code = await async_main(["graph", "export", sess_id, "-o", export_json, "--db", db_file])
     assert code == EXIT_SUCCESS
     capsys.readouterr()  # clear buffer
     with open(export_json, "r") as f:
@@ -375,7 +387,7 @@ async def test_cli_session_and_graph_commands(tmp_path, capsys):
     assert len(exported["nodes"]) >= 1
 
     # 6. Telemetry Snapshot
-    code = main(["telemetry", "snapshot", sess_id, "--db", db_file])
+    code = await async_main(["telemetry", "snapshot", sess_id, "--db", db_file])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     snap = json.loads(captured.out)
@@ -383,7 +395,7 @@ async def test_cli_session_and_graph_commands(tmp_path, capsys):
     assert snap["graph_summary"]["total_nodes"] >= 1
 
     # 7. Session Verify Audit
-    code = main(["session", "verify-audit", sess_id, "--db", db_file, "--json"])
+    code = await async_main(["session", "verify-audit", sess_id, "--db", db_file, "--json"])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     audit_data = json.loads(captured.out)
@@ -421,7 +433,7 @@ async def test_cli_graph_encrypted_export_and_import(tmp_path, capsys):
     await store.close()
 
     # 2. Encrypted Export
-    code = main(
+    code = await async_main(
         [
             "graph",
             "export",
@@ -444,7 +456,7 @@ async def test_cli_graph_encrypted_export_and_import(tmp_path, capsys):
     assert data.startswith(b"ETHER_SECURE_ARC")
 
     # 3. Import into new target DB
-    code = main(
+    code = await async_main(
         [
             "graph",
             "import",
@@ -505,32 +517,38 @@ async def test_cli_graph_list_nodes_include_stale_and_prune(tmp_path, capsys):
     await store.close()
 
     # 1. Default list-nodes without --include-stale (JSON)
-    code = main(["graph", "list-nodes", sess_id, "--json", "--db", db_file])
+    code = await async_main(["graph", "list-nodes", sess_id, "--json", "--db", db_file])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes = json.loads(captured.out)
+    nodes = json.loads(captured.out)["nodes"]
     assert len(nodes) == 1
     assert nodes[0]["pik"]["ip"] == "10.0.0.2"
 
     # 2. list-nodes with --include-stale (JSON)
-    code = main(["graph", "list-nodes", sess_id, "--include-stale", "--json", "--db", db_file])
+    code = await async_main(
+        ["graph", "list-nodes", sess_id, "--include-stale", "--json", "--db", db_file]
+    )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes_all = json.loads(captured.out)
+    nodes_all = json.loads(captured.out)["nodes"]
     assert len(nodes_all) == 2
 
     # 3. Prune stale nodes
-    code = main(["graph", "prune", sess_id, "--max-age", "3600", "--json", "--db", db_file])
+    code = await async_main(
+        ["graph", "prune", sess_id, "--max-age", "3600", "--json", "--db", db_file]
+    )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     prune_res = json.loads(captured.out)
     assert prune_res["pruned_nodes"] == 1
 
     # 4. list-nodes with --include-stale now only has 1 node left
-    code = main(["graph", "list-nodes", sess_id, "--include-stale", "--json", "--db", db_file])
+    code = await async_main(
+        ["graph", "list-nodes", sess_id, "--include-stale", "--json", "--db", db_file]
+    )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes_remaining = json.loads(captured.out)
+    nodes_remaining = json.loads(captured.out)["nodes"]
     assert len(nodes_remaining) == 1
     assert nodes_remaining[0]["pik"]["ip"] == "10.0.0.2"
 
@@ -548,7 +566,9 @@ async def test_cli_graph_search(tmp_path, capsys):
     await store.close()
 
     # 1. Search Table output
-    code = main(["graph", "search", sess_id, "Debian Linux database host", "--db", db_file])
+    code = await async_main(
+        ["graph", "search", sess_id, "Debian Linux database host", "--db", db_file]
+    )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     assert "SCORE" in captured.out
@@ -556,19 +576,21 @@ async def test_cli_graph_search(tmp_path, capsys):
     assert "10.10.10.5" in captured.out
 
     # 2. Search JSON output
-    code = main(
+    code = await async_main(
         ["graph", "search", sess_id, "Debian Linux database host", "--json", "--db", db_file]
     )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    results = json.loads(captured.out)
+    results = json.loads(captured.out)["results"]
     assert len(results) >= 1
     assert results[0]["schema_type"] == "network.host"
     assert "similarity" in results[0]
     assert results[0]["similarity"] > 0.0
 
     # 3. Search with no matches / min_score 0.99
-    code = main(["graph", "search", sess_id, "unrelated query", "-m", "0.99", "--db", db_file])
+    code = await async_main(
+        ["graph", "search", sess_id, "unrelated query", "-m", "0.99", "--db", db_file]
+    )
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     assert "No semantic matches found" in captured.out
@@ -728,18 +750,18 @@ async def test_cli_graph_list_nodes_credential_masking(tmp_path, capsys):
     await store.close()
 
     # 1. Default (masked)
-    code = main(["graph", "list-nodes", sess_id, "--json", "--db", db_file])
+    code = await async_main(["graph", "list-nodes", sess_id, "--json", "--db", db_file])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
     assert "SuperSecretPassword123!" not in captured.out
-    nodes = json.loads(captured.out)
+    nodes = json.loads(captured.out)["nodes"]
     cred_node = next(n for n in nodes if n["schema_type"] == "credential.found")
     assert cred_node["data"]["password"] == "********"
 
     # 2. With --unmask
-    code = main(["graph", "list-nodes", sess_id, "--unmask", "--json", "--db", db_file])
+    code = await async_main(["graph", "list-nodes", sess_id, "--unmask", "--json", "--db", db_file])
     assert code == EXIT_SUCCESS
     captured = capsys.readouterr()
-    nodes_unmasked = json.loads(captured.out)
+    nodes_unmasked = json.loads(captured.out)["nodes"]
     cred_node_unmasked = next(n for n in nodes_unmasked if n["schema_type"] == "credential.found")
     assert cred_node_unmasked["data"]["password"] == "SuperSecretPassword123!"

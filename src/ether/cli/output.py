@@ -6,7 +6,7 @@ import sys
 from enum import Enum
 from typing import Any, Mapping, Optional, Sequence
 
-from ether.cli.formatters import print_error, print_json
+from ether.cli.formatters import print_error, print_json, print_table
 from ether.common.diagnostics import failure
 
 _VALUE_OPTIONS = {
@@ -155,3 +155,70 @@ def emit_chunk(text: str, *, is_json: bool = False, is_quiet: bool = False) -> N
     stream = sys.stderr if is_json else sys.stdout
     stream.write(text)
     stream.flush()
+
+
+def context_modes(context: Any) -> tuple[bool, bool]:
+    """Safely extract (is_json, is_quiet) from a CliContext or test double."""
+    raw_json = getattr(context, "is_json", False)
+    raw_quiet = getattr(context, "is_quiet", False)
+    is_json = raw_json if isinstance(raw_json, bool) else False
+    is_quiet = raw_quiet if isinstance(raw_quiet, bool) else False
+    return is_json, is_quiet
+
+
+def build_success_envelope(
+    payload: Optional[Mapping[str, Any]] = None,
+    *,
+    status: str = "ok",
+    exit_code: int = 0,
+    message: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a canonical CLI success/data envelope with is_error, status, and exit_code."""
+    envelope: dict[str, Any] = {}
+    if payload:
+        envelope.update(payload)
+    envelope["is_error"] = False
+    envelope.setdefault("status", status)
+    envelope["exit_code"] = exit_code
+    if message is not None:
+        envelope.setdefault("message", message)
+    return envelope
+
+
+def emit_success_response(
+    payload: Optional[Mapping[str, Any]] = None,
+    *,
+    human_text: Optional[str] = None,
+    status: str = "ok",
+    exit_code: int = 0,
+    message: Optional[str] = None,
+    is_json: bool = False,
+    is_quiet: bool = False,
+) -> dict[str, Any]:
+    """Emit a canonical success response in JSON, human, or quiet mode."""
+    envelope = build_success_envelope(
+        payload,
+        status=status,
+        exit_code=exit_code,
+        message=message,
+    )
+    if is_json:
+        emit_json_response(envelope)
+    elif not is_quiet and human_text is not None:
+        text = human_text if human_text.endswith("\n") else f"{human_text}\n"
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    return envelope
+
+
+def emit_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    *,
+    is_json: bool = False,
+    is_quiet: bool = False,
+) -> None:
+    """Emit an ASCII table to stdout in human mode, suppressed in JSON and quiet modes."""
+    if is_json or is_quiet:
+        return
+    print_table(list(headers), [[str(cell) for cell in row] for row in rows])

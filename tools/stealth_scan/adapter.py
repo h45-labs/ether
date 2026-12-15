@@ -29,29 +29,32 @@ class StealthScanAdapter(ToolAdapter):
 
     def build_command(self, target: BaseFinding, params: Dict[str, Any]) -> List[str]:
         host = self.extract_host(target) or "127.0.0.1"
-        flags_val = params.get("flags") or params.get("raw_flags") or ""
-        if isinstance(flags_val, list):
-            flags_str = " ".join(str(f) for f in flags_val)
-        else:
-            flags_str = str(flags_val).strip()
+        flags_val = params.get("flags")
         mode = params.get("mode")
         ports = params.get("ports")
 
-        if flags_str:
-            import shlex
+        tokens: List[str] = []
+        if isinstance(flags_val, (list, tuple)):
+            tokens = [str(f) for f in flags_val]
+        else:
+            raw_str = flags_val if flags_val is not None else (params.get("raw_flags") or "")
+            flags_str = str(raw_str).strip()
+            if flags_str:
+                import shlex
 
-            tokens = shlex.split(flags_str)
-            idx = 0
-            while idx < len(tokens):
-                t = tokens[idx]
-                if t in ("--mode", "-m") and idx + 1 < len(tokens):
-                    mode = tokens[idx + 1]
-                    idx += 2
-                elif t in ("--ports", "-p") and idx + 1 < len(tokens):
-                    ports = tokens[idx + 1]
-                    idx += 2
-                else:
-                    idx += 1
+                tokens = shlex.split(flags_str)
+
+        idx = 0
+        while idx < len(tokens):
+            t = tokens[idx]
+            if t in ("--mode", "-m") and idx + 1 < len(tokens):
+                mode = tokens[idx + 1]
+                idx += 2
+            elif t in ("--ports", "-p") and idx + 1 < len(tokens):
+                ports = tokens[idx + 1]
+                idx += 2
+            else:
+                idx += 1
 
         cmd = ["stealth_scan", "--mode", str(mode or "syn")]
         if ports:

@@ -603,7 +603,7 @@ async def test_cli_caller_identity_resolution_and_escalation_denial(tmp_path, mo
         CliContext,
         resolve_cli_caller,
     )
-    from ether.cli.router import build_parser, main
+    from ether.cli.router import async_main, build_parser
 
     for env_key in (
         "CI",
@@ -676,7 +676,7 @@ async def test_cli_caller_identity_resolution_and_escalation_denial(tmp_path, mo
         )
 
     # End-to-end CLI invocation with forged trust source returns SCOPE_BLOCKED
-    code_forged = main(
+    code_forged = await async_main(
         [
             "--data-dir",
             str(tmp_path / "cli_forged"),
@@ -697,7 +697,7 @@ async def test_cli_caller_identity_resolution_and_escalation_denial(tmp_path, mo
 
     # Automated/delegated CLI cannot escalate to --policy unrestricted
     for flag_set in (["--automated"], ["--delegated-by", "agent-1"]):
-        code_unres = main(
+        code_unres = await async_main(
             [
                 "--data-dir",
                 str(tmp_path / "cli_unres"),
@@ -840,3 +840,747 @@ async def test_sdk_mcp_and_pipeline_identity_matrix(tmp_path):
             _CURRENT_AUTH_CONTEXT.reset(tok)
     finally:
         await store.close()
+
+
+# ---------------------------------------------------------------------------
+# #154 Full Capability Boundary Enforcement (Files, Quotas, Evidence, Admin)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_non_widening_ceilings_across_all_four_grant_layers_and_quotas(tmp_path):
+    """Prove deployment, caller, session, and request grants never widen across any dimension."""
+    base_dir = tmp_path / "workspace"
+    sub_dir = base_dir / "evidence"
+    other_dir = tmp_path / "outside"
+    base_dir.mkdir()
+    sub_dir.mkdir()
+    other_dir.mkdir()
+
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("W")
+        sess_allowed = await store.create_session(ws_id, "allowed")
+        sess_other = await store.create_session(ws_id, "other")
+
+        deployment_grant = PermissionGrant(
+            operations=frozenset(
+                {Capability.READ, Capability.EXECUTE, Capability.EXPORT, Capability.EVIDENCE_ADD}
+            ),
+            allowed_tools=frozenset({"nmap", "gobuster"}),
+            allowed_sessions=frozenset({sess_allowed, sess_other}),
+            allowed_cidrs=("192.0.2.0/24",),
+            allowed_destinations=frozenset({"192.0.2.10", "192.0.2.20"}),
+            allowed_paths=frozenset({str(base_dir)}),
+            max_timeout_seconds=60.0,
+            max_requests_per_session=5,
+            max_concurrent_jobs=2,
+            max_output_bytes=4096,
+            allow_shell=False,
+            allow_unrestricted_mode=False,
+        )
+        gw = ActionGateway(_make_mock_registry(), store=store, deployment_grant=deployment_grant)
+
+        # Remote agent with narrow MCP scopes (only telemetry:read + tool:execute)
+        caller = CallerIdentity(
+            principal_id="remote-agent",
+            principal_type=PrincipalType.AGENT,
+            interface=InterfaceType.MCP_HTTP,
+            trust_source=TrustSource.HMAC_BEARER,
+            authenticated=True,
+            scopes=("tool:execute",),
+            correlation_id="corr-ceiling-1",
+        )
+        session_grant = PermissionGrant(
+            operations=frozenset({Capability.EXECUTE, Capability.ADMIN, Capability.SEAL}),
+            allowed_tools=frozenset({"nmap"}),
+            allowed_sessions=frozenset({sess_allowed}),
+            allowed_cidrs=("192.0.2.0/26",),
+            allowed_destinations=frozenset({"192.0.2.10"}),
+            allowed_paths=frozenset({str(sub_dir)}),
+            max_timeout_seconds=30.0,
+            max_requests_per_session=3,
+            max_concurrent_jobs=1,
+            max_output_bytes=2048,
+        )
+        # Request attempts to widen every single field
+        widening_request = PermissionGrant(
+            operations=frozenset(Capability),
+            allowed_tools=frozenset({"nmap", "sqlmap"}),
+            allowed_sessions=frozenset({sess_allowed, sess_other}),
+            allowed_cidrs=("0.0.0.0/0",),
+            allowed_destinations=frozenset({"192.0.2.10", "198.51.100.1"}),
+            allowed_paths=frozenset({str(tmp_path)}),
+            max_timeout_seconds=999.0,
+            max_requests_per_session=100,
+            max_concurrent_jobs=50,
+            max_output_bytes=10_000_000,
+            allow_shell=True,
+            allow_unrestricted_mode=True,
+        )
+
+        effective = gw.derive_effective_grant(
+            caller,
+            session_id=sess_allowed,
+            session_grant=session_grant,
+            request_grant=widening_request,
+        )
+        # Only Capability.EXECUTE survives deployment & caller & session & request
+        assert effective.operations == frozenset({Capability.EXECUTE})
+        assert effective.allowed_tools == frozenset({"nmap"})
+        assert effective.allowed_sessions == frozenset({sess_allowed})
+        assert effective.allowed_cidrs == ("192.0.2.0/26",)
+        assert effective.allowed_destinations == frozenset({"192.0.2.10"})
+        # Path-tree intersection narrows base_dir + sub_dir -> sub_dir
+        assert effective.allowed_paths == frozenset({str(sub_dir)})
+        assert effective.max_timeout_seconds == 30.0
+        assert effective.max_requests_per_session == 3
+        assert effective.max_concurrent_jobs == 1
+        assert effective.max_output_bytes == 2048
+        assert effective.allow_shell is False
+        assert effective.allow_unrestricted_mode is False
+
+        # Disjoint path grant collapses allowed_paths to empty frozenset
+        disjoint = deployment_grant.intersect(
+            PermissionGrant(allowed_paths=frozenset({str(other_dir)}))
+        )
+        assert disjoint.allowed_paths == frozenset()
+
+        # Other session is rejected
+        denied_other = gw.derive_effective_grant(
+            caller,
+            session_id=sess_other,
+            session_grant=session_grant,
+            request_grant=widening_request,
+        )
+        assert denied_other.operations == frozenset()
+    finally:
+        await store.close()
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_file_and_artifact_path_ceilings_enforced_with_audits(tmp_path):
+    """Enforce allowed_paths and symlink protection across evidence export and artifact ingest."""
+    import json
+
+    from ether.graph.provenance import ProvenanceStore
+    from ether.services.artifacts import ArtifactAuthContext, ArtifactIngestLimits, ingest_artifact
+    from ether.services.evidence_lifecycle import (
+        EvidenceLifecycleAuthContext,
+        export_session_evidence_summary,
+    )
+
+    allowed_root = tmp_path / "allowed"
+    outside_root = tmp_path / "outside"
+    data_dir = allowed_root / "data"
+    allowed_root.mkdir()
+    outside_root.mkdir()
+    data_dir.mkdir()
+
+    artifact_in = allowed_root / "scan.json"
+    artifact_in.write_text(
+        json.dumps(
+            {
+                "artifact_type": "ether.artifact.v1",
+                "format_version": "1.0",
+                "records": [
+                    {
+                        "schema_type": "network.host",
+                        "pik": {"ip": "192.0.2.50"},
+                        "data": {"hostname": "web-01"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    outside_artifact = outside_root / "secret.json"
+    outside_artifact.write_text(artifact_in.read_text(encoding="utf-8"), encoding="utf-8")
+    symlink_artifact = allowed_root / "link.json"
+    symlink_artifact.symlink_to(outside_artifact)
+
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("W")
+        sess_id = await store.create_session(ws_id, "S")
+        prov = ProvenanceStore(store)
+        await prov.initialize()
+
+        gw = ActionGateway(
+            _make_mock_registry(),
+            store=store,
+            deployment_grant=PermissionGrant(
+                operations=frozenset({Capability.EVIDENCE_ADD, Capability.EXPORT, Capability.READ}),
+                allowed_paths=frozenset({str(allowed_root)}),
+                max_output_bytes=65536,
+            ),
+        )
+        caller = CallerIdentity.local_sdk("importer-1", correlation_id="corr-files-1")
+        art_auth = ArtifactAuthContext(
+            can_read_artifact=True,
+            can_write_graph=True,
+            allowed_roots=[str(allowed_root), str(outside_root)],
+            allowed_sessions=frozenset({sess_id}),
+        )
+
+        # 1. Path outside gateway allowed_paths is rejected even if ArtifactAuthContext allows it
+        with pytest.raises(ActionValidationError, match="allowed_paths"):
+            await ingest_artifact(
+                store,
+                prov,
+                sess_id,
+                outside_artifact,
+                auth=art_auth,
+                limits=ArtifactIngestLimits(max_bytes=4096),
+                gateway=gw,
+                caller=caller,
+                request_grant=PermissionGrant(allowed_paths=frozenset({str(outside_root)})),
+            )
+        deny_rec = gw.get_audit_records()[-1]
+        assert deny_rec.allowed is False
+        assert deny_rec.operation == Capability.EVIDENCE_ADD
+        assert deny_rec.correlation_id == "corr-files-1"
+        assert deny_rec.principal_id == "importer-1"
+        assert deny_rec.policy_version == gw.policy_version
+        assert deny_rec.isolation_verified is False
+
+        # 2. Symlink inside allowed_root pointing outside is rejected
+        with pytest.raises(ActionValidationError, match="Symlink"):
+            await ingest_artifact(
+                store,
+                prov,
+                sess_id,
+                symlink_artifact,
+                auth=art_auth,
+                limits=ArtifactIngestLimits(max_bytes=4096),
+                gateway=gw,
+                caller=caller,
+            )
+        assert gw.get_audit_records()[-1].allowed is False
+
+        # 3. Valid path inside allowed_root succeeds and audits ALLOW
+        res = await ingest_artifact(
+            store,
+            prov,
+            sess_id,
+            artifact_in,
+            auth=art_auth,
+            limits=ArtifactIngestLimits(max_bytes=4096),
+            gateway=gw,
+            caller=caller,
+        )
+        assert res.valid_records == 1
+        allow_rec = gw.get_audit_records()[-1]
+        assert allow_rec.allowed is True
+        assert allow_rec.operation == Capability.EVIDENCE_ADD
+        assert allow_rec.validation_passed is True
+        assert allow_rec.supervision_active is True
+        assert allow_rec.isolation_verified is False
+
+        # 4. Evidence export: output_path outside gateway allowed_paths is rejected before writing
+        ev_dir = data_dir / "evidence" / sess_id
+        ev_dir.mkdir(parents=True)
+        ev_auth = EvidenceLifecycleAuthContext(
+            can_export_summary=True,
+            allowed_sessions=frozenset({sess_id}),
+            allowed_roots=[str(allowed_root), str(outside_root)],
+        )
+        bad_export_path = outside_root / "leak.json"
+        with pytest.raises(ActionValidationError, match="allowed_paths"):
+            await export_session_evidence_summary(
+                store,
+                sess_id,
+                auth=ev_auth,
+                data_dir=str(data_dir),
+                evidence_dir=ev_dir,
+                output_path=bad_export_path,
+                gateway=gw,
+                caller=caller,
+            )
+        assert not bad_export_path.exists()
+        assert gw.get_audit_records()[-1].allowed is False
+        assert gw.get_audit_records()[-1].operation == Capability.EXPORT
+
+        # 5. Valid export inside allowed_root succeeds and writes file + ALLOW audit
+        good_export_path = allowed_root / "summary.json"
+        export_obj = await export_session_evidence_summary(
+            store,
+            sess_id,
+            auth=ev_auth,
+            data_dir=str(data_dir),
+            evidence_dir=ev_dir,
+            output_path=good_export_path,
+            gateway=gw,
+            caller=caller,
+        )
+        assert export_obj.session_id == sess_id
+        assert good_export_path.exists()
+        assert gw.get_audit_records()[-1].allowed is True
+        assert gw.get_audit_records()[-1].operation == Capability.EXPORT
+    finally:
+        await store.close()
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_quota_limits_enforced_for_requests_concurrency_and_output_bytes():
+    """Enforce max_requests_per_session, max_concurrent_jobs, and max_output_bytes ceilings."""
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("W")
+        sess_id = await store.create_session(ws_id, "S")
+
+        gw = ActionGateway(
+            _make_mock_registry(),
+            store=store,
+            deployment_grant=PermissionGrant(
+                max_requests_per_session=2,
+                max_concurrent_jobs=1,
+                max_output_bytes=1024,
+                max_timeout_seconds=30.0,
+            ),
+        )
+        fake_exec = RecordingFakeExecutionSession()
+        active_count = 0
+        fake_exec.get_active_jobs_count = lambda sid=None: active_count  # type: ignore[attr-defined]
+        svc = SupervisedExecutionService(gw, store, execution_session=fake_exec)
+        caller = CallerIdentity.local_sdk("quota-worker", correlation_id="corr-quota-1")
+
+        # 1. First two executions succeed
+        for idx in range(2):
+            res = await svc.execute_tool(
+                "nmap",
+                f"192.0.2.{10 + idx}",
+                session_id=sess_id,
+                timeout_seconds=10.0,
+                caller=caller,
+                requested_grant=PermissionGrant(max_requests_per_session=99),  # cannot widen
+            )
+            assert res["is_error"] is False
+        assert len(fake_exec.dispatched_actions) == 2
+
+        # 2. Third execution exceeds max_requests_per_session=2
+        res_quota = await svc.execute_tool(
+            "nmap",
+            "192.0.2.12",
+            session_id=sess_id,
+            timeout_seconds=10.0,
+            caller=caller,
+        )
+        assert res_quota["is_error"] is True
+        assert res_quota["error"] == "SCOPE_BLOCKED"
+        assert len(fake_exec.dispatched_actions) == 2
+        assert gw.get_audit_records()[-1].allowed is False
+
+        # 3. Concurrency ceiling in a fresh session
+        sess2 = await store.create_session(ws_id, "S2")
+        active_count = 1
+        res_conc = await svc.execute_tool(
+            "nmap",
+            "192.0.2.20",
+            session_id=sess2,
+            timeout_seconds=10.0,
+            caller=caller,
+        )
+        assert res_conc["is_error"] is True
+        assert res_conc["error"] == "SCOPE_BLOCKED"
+        assert gw.get_audit_records()[-1].allowed is False
+
+        # 4. Output bytes ceiling enforced by authorize_operation
+        with pytest.raises(ActionValidationError, match="exceeds ceiling"):
+            await gw.authorize_operation(
+                caller=caller,
+                operation=Capability.EXPORT,
+                session_id=sess2,
+                requested_output_bytes=2048,
+            )
+        assert gw.get_audit_records()[-1].allowed is False
+    finally:
+        await store.close()
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_evidence_and_admin_capabilities_enforced_independently(tmp_path):
+    """Enforce READ, EXPORT, EVIDENCE_ADD, SEAL, and ADMIN independently across SDK/lifecycle."""
+    from ether.sdk import Ether
+    from ether.services.evidence_lifecycle import (
+        EvidenceLifecycleAuthContext,
+        expire_session_evidence,
+        preview_session_retention,
+    )
+
+    data_dir = tmp_path / "ev_admin_data"
+    data_dir.mkdir()
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("W")
+        sess_id = await store.create_session(ws_id, "S")
+        ev_dir = data_dir / "evidence" / sess_id
+        ev_dir.mkdir(parents=True)
+
+        # Gateway allows READ + EXPORT + SEAL, but NOT ADMIN
+        gw = ActionGateway(
+            _make_mock_registry(),
+            store=store,
+            deployment_grant=PermissionGrant(
+                operations=frozenset({Capability.READ, Capability.EXPORT, Capability.SEAL}),
+                allowed_paths=frozenset({str(data_dir)}),
+            ),
+        )
+        # 1. Retention preview (Capability.READ) succeeds
+        ev_auth = EvidenceLifecycleAuthContext(
+            can_preview_retention=True,
+            can_expire_evidence=True,
+            reason="retention-test",
+            allowed_sessions=frozenset({sess_id}),
+            allowed_roots=[str(data_dir)],
+        )
+        local_op = CallerIdentity.local_cli("alice", correlation_id="corr-admin-1")
+        preview = await preview_session_retention(
+            store,
+            sess_id,
+            auth=ev_auth,
+            data_dir=str(data_dir),
+            evidence_dir=ev_dir,
+            gateway=gw,
+            caller=local_op,
+        )
+        assert preview.session_id == sess_id
+        assert gw.get_audit_records()[-1].allowed is True
+        assert gw.get_audit_records()[-1].operation == Capability.READ
+
+        # 2. SDK read methods enforce Capability.READ and reject callers lacking READ
+        sdk = Ether(
+            store=store,
+            registry=_make_mock_registry(),
+            gateway=gw,
+            settings=MagicMock(telemetry=MagicMock(default_query_limit=50)),
+            session_id=sess_id,
+            caller=local_op,
+        )
+        rows = await sdk.query(session_id=sess_id)
+        assert rows == []
+        with pytest.raises(ActionValidationError, match="lacks capability 'read'"):
+            await sdk.query(
+                session_id=sess_id,
+                request_grant=PermissionGrant(operations=frozenset({Capability.DISCOVERY})),
+            )
+        assert gw.get_audit_records()[-1].allowed is False
+        assert gw.get_audit_records()[-1].operation == Capability.READ
+
+        # 3. Session sealing (Capability.SEAL) fails when session_grant omits SEAL
+        with pytest.raises(ActionValidationError, match="lacks capability 'seal'"):
+            await sdk.close_session(
+                sess_id,
+                session_grant=PermissionGrant(operations=frozenset({Capability.READ})),
+            )
+        assert await store.is_session_closed(sess_id) is False
+        assert gw.get_audit_records()[-1].allowed is False
+        assert gw.get_audit_records()[-1].operation == Capability.SEAL
+
+        # 4. Session sealing succeeds when Capability.SEAL is granted
+        await sdk.close_session(sess_id)
+        assert await store.is_session_closed(sess_id) is True
+        assert gw.get_audit_records()[-1].allowed is True
+        assert gw.get_audit_records()[-1].operation == Capability.SEAL
+
+        # 5. Evidence expiry (Capability.ADMIN) fails when deployment_grant omits ADMIN
+        with pytest.raises(ActionValidationError, match="lacks capability 'admin'"):
+            await expire_session_evidence(
+                store,
+                sess_id,
+                auth=ev_auth,
+                data_dir=str(data_dir),
+                evidence_dir=ev_dir,
+                gateway=gw,
+                caller=local_op,
+            )
+        assert gw.get_audit_records()[-1].allowed is False
+        assert gw.get_audit_records()[-1].operation == Capability.ADMIN
+
+        # 6. Admin gateway allows Capability.ADMIN for local operator, denies for remote agent
+        admin_gw = ActionGateway(
+            _make_mock_registry(),
+            store=store,
+            policy=GatePolicy.UNRESTRICTED,
+            deployment_grant=PermissionGrant(
+                operations=frozenset({Capability.ADMIN, Capability.READ}),
+                allowed_paths=frozenset({str(data_dir)}),
+                allow_unrestricted_mode=True,
+            ),
+        )
+        remote_agent = CallerIdentity(
+            principal_id="agent-remote",
+            principal_type=PrincipalType.AGENT,
+            interface=InterfaceType.MCP_HTTP,
+            trust_source=TrustSource.HMAC_BEARER,
+            authenticated=True,
+            scopes=("telemetry:read", "session:mutate"),
+            correlation_id="corr-admin-remote",
+        )
+        with pytest.raises(ActionValidationError, match="operator/unrestricted"):
+            await expire_session_evidence(
+                store,
+                sess_id,
+                auth=ev_auth,
+                data_dir=str(data_dir),
+                evidence_dir=ev_dir,
+                gateway=admin_gw,
+                caller=remote_agent,
+            )
+        assert admin_gw.get_audit_records()[-1].allowed is False
+
+        expiry_res = await expire_session_evidence(
+            store,
+            sess_id,
+            auth=ev_auth,
+            data_dir=str(data_dir),
+            evidence_dir=ev_dir,
+            gateway=admin_gw,
+            caller=local_op,
+        )
+        assert expiry_res.session_id == sess_id
+        assert admin_gw.get_audit_records()[-1].allowed is True
+        assert admin_gw.get_audit_records()[-1].operation == Capability.ADMIN
+    finally:
+        await store.close()
+
+
+# ---------------------------------------------------------------------------
+# #155: Post-Transformation Enforcement & Subprocess Recording Fake
+# ---------------------------------------------------------------------------
+
+
+class _FakeStream:
+    async def read(self, _n: int = 65536) -> bytes:
+        return b""
+
+
+class _FakeSubprocess:
+    def __init__(self) -> None:
+        self.stdout = _FakeStream()
+        self.stderr = _FakeStream()
+        self.returncode = 0
+        self.pid = 42424
+
+    async def wait(self) -> int:
+        return 0
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_post_transformation_vector_preserved_through_executor_subprocess(
+    monkeypatch, tmp_path
+):
+    """Verify final argument vector after adapter transformations reaches subprocess intact."""
+    import asyncio
+    from typing import Dict
+
+    from ether.core.executor import Executor
+    from ether.core.session import ExecutionSession
+    from ether.registry.adapter import ToolAdapter
+    from ether.registry.registry import ToolRegistry
+    from ether.schemas.base import BaseFinding
+    from ether.schemas.network import NetworkHost
+    from tools.nmap.adapter import _build_stage2_flags, _strip_version_flags
+    from tools.stealth_scan.adapter import StealthScanAdapter
+
+    monkeypatch.setenv("PATH", "/nonexistent")
+
+    recorded_execs: list[tuple[str, ...]] = []
+
+    async def fake_create_subprocess_exec(*cmd, **kwargs):
+        recorded_execs.append(tuple(cmd))
+        return _FakeSubprocess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    vector = ("-v", "", "   ", "hello   world", "tést—unicode", "-v", "--", "-p", "80")
+    host = NetworkHost.create(ip="192.0.2.20")
+
+    # 1. ToolAdapter.normalize_flags & expand_flag_macros preserve empty, whitespace, Unicode, order, repetitions
+    class BoundaryAdapter(ToolAdapter):
+        name = "boundary_tool"
+
+        def validate_install(self) -> bool:
+            return True
+
+        def build_command(self, target: BaseFinding, params: Dict[str, Any]) -> List[str]:
+            flags = self.expand_flag_macros(self.normalize_flags(params), target)
+            return ["boundary_tool", *flags]
+
+        async def parse_output(self, raw_stdout: str, target: BaseFinding, context=None):
+            if False:
+                yield target
+
+    adapter = BoundaryAdapter()
+    assert adapter.normalize_flags({"flags": list(vector)}) == list(vector)
+
+    # StealthScanAdapter must not re-split list flags via shlex
+    stealth = StealthScanAdapter()
+    stealth_cmd = stealth.build_command(host, {"flags": ["--mode", "syn", "--ports", "80,443"]})
+    assert stealth_cmd == ["stealth_scan", "--mode", "syn", "--ports", "80,443", "192.0.2.20"]
+
+    # 2. Direct Executor.run_tool with authorized_args delivers exact boundary vector
+    executor = Executor()
+    async for _ in executor.run_tool(
+        adapter,
+        host,
+        {"flags": list(vector)},
+        task_id="t-boundary",
+        authorized_args=vector,
+    ):
+        pass
+    assert recorded_execs[-1] == ("boundary_tool", *vector)
+
+    # 3. Full ExecutionSession -> Executor -> subprocess path with NmapAdapter (including -sV + broad ports)
+    store = GraphStore(":memory:")
+    await store.initialize()
+    try:
+        ws_id = await store.create_workspace("W")
+        sess_id = await store.create_session(ws_id, "S")
+        reg = ToolRegistry("tools")
+        reg.load_tools()
+        nmap_adapter = reg.get_tool("nmap")["adapter"]
+        monkeypatch.setattr(nmap_adapter, "validate_install", lambda: True)
+        gw = ActionGateway(reg, store=store, policy=GatePolicy.SAFE)
+        exec_sess = ExecutionSession.create(
+            store, gateway=gw, registry=reg, data_dir=str(tmp_path / "sess")
+        )
+        svc = SupervisedExecutionService(gw, store, execution_session=exec_sess)
+        op_caller = CallerIdentity.local_cli("alice")
+
+        # Nmap two-stage flags (-sV + broad -p 1-1000) must NOT be rewritten when authorized_args is set
+        nmap_flags = ["-sV", "-p", "1-1000"]
+        res = await svc.execute_tool(
+            "nmap",
+            "192.0.2.20",
+            arguments={"flags": nmap_flags},
+            session_id=sess_id,
+            caller=op_caller,
+        )
+        assert res["is_error"] is False, res
+        dispatched_cmd = recorded_execs[-1]
+        assert dispatched_cmd[0] == "nmap"
+        # Exact contiguous authorized_args preserved inside nmap command
+        assert any(
+            dispatched_cmd[i : i + len(nmap_flags)] == tuple(nmap_flags)
+            for i in range(1, len(dispatched_cmd) - len(nmap_flags) + 1)
+        )
+        # Stage 1/Stage 2 mutations of authorized_args would be rejected if attempted directly
+        for mutated in (_strip_version_flags(nmap_flags), _build_stage2_flags(nmap_flags, [80])):
+            before = len(recorded_execs)
+            with pytest.raises(PermissionError, match="do not preserve authorized_args"):
+                async for _ in executor.run_tool(
+                    nmap_adapter,
+                    host,
+                    {"flags": mutated},
+                    task_id="t-stage-mutated",
+                    authorized_args=tuple(nmap_flags),
+                ):
+                    pass
+            assert len(recorded_execs) == before
+    finally:
+        await store.close()
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_post_transformation_mismatch_rejected_before_process_creation(monkeypatch):
+    """Verify any post-transformation boundary drift or flag injection is rejected before subprocess."""
+    import asyncio
+    from typing import Dict
+
+    from ether.core.executor import Executor
+    from ether.registry.adapter import ToolAdapter
+    from ether.schemas.base import BaseFinding
+    from ether.schemas.network import NetworkHost
+
+    monkeypatch.setenv("PATH", "/nonexistent")
+
+    spawned: list[tuple[str, ...]] = []
+
+    async def fake_create_subprocess_exec(*cmd, **kwargs):
+        spawned.append(tuple(cmd))
+        return _FakeSubprocess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    host = NetworkHost.create(ip="192.0.2.30")
+    executor = Executor()
+    authorized = ("-v", "", "hello   world", "tést—unicode", "-v", "--", "-p", "80")
+
+    class MutatingAdapter(ToolAdapter):
+        name = "mutating_tool"
+
+        def __init__(self, transform):
+            self._transform = transform
+
+        def validate_install(self) -> bool:
+            return True
+
+        def build_command(self, target: BaseFinding, params: Dict[str, Any]) -> List[str]:
+            return self._transform(list(params.get("flags", [])))
+
+        async def parse_output(self, raw_stdout: str, target: BaseFinding, context=None):
+            if False:
+                yield target
+
+    bad_transforms = [
+        # Drops empty value ""
+        lambda f: ["mutating_tool", *[x for x in f if x != ""]],
+        # Splits whitespace inside element
+        lambda f: ["mutating_tool", *[part for x in f for part in (x.split() if x else [""])]],
+        # Deduplicates repeated "-v"
+        lambda f: ["mutating_tool", *dict.fromkeys(f)],
+        # Reorders arguments
+        lambda f: ["mutating_tool", *reversed(f)],
+        # Drops "--" option boundary
+        lambda f: ["mutating_tool", *[x for x in f if x != "--"]],
+        # Alters Unicode
+        lambda f: ["mutating_tool", *[x.replace("é", "e") for x in f]],
+        # Injects unauthorized flag after authorized_args
+        lambda f: ["mutating_tool", *f, "--unauthorized"],
+        # Injects unauthorized flag before authorized_args
+        lambda f: ["mutating_tool", "--script=evil", *f],
+        # Injects control character (NUL/LF)
+        lambda f: ["mutating_tool", *f[:-1], f[-1] + "\n--evil"],
+    ]
+
+    for transform in bad_transforms:
+        with pytest.raises(PermissionError):
+            async for _ in executor.run_tool(
+                MutatingAdapter(transform),
+                host,
+                {"flags": list(authorized)},
+                task_id="t-reject",
+                authorized_args=authorized,
+            ):
+                pass
+        assert spawned == []
+
+    # Shell execution must also be rejected when authorized_args is enforced
+    with pytest.raises(PermissionError, match="Shell execution is disallowed"):
+        async for _ in executor.run_tool(
+            MutatingAdapter(lambda f: ["mutating_tool", *f]),
+            host,
+            {"flags": list(authorized)},
+            task_id="t-shell-reject",
+            use_shell=True,
+            authorized_args=authorized,
+        ):
+            pass
+    assert spawned == []

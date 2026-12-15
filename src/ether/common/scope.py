@@ -300,6 +300,81 @@ class ScopeValidator:
         if not resolved_ips and not policy_is_unrestricted:
             return ScopeVerdict(False, "UNRESOLVABLE_DOMAIN", host)
 
+        return cls._evaluate_resolved_ips(
+            resolved_ips=resolved_ips,
+            verdict=verdict,
+            scope=scope,
+            policy_is_unrestricted=policy_is_unrestricted,
+            pin=pin,
+        )
+
+    @classmethod
+    def check_destination_sync(
+        cls,
+        target: str,
+        scope: Optional[EngagementScope] = None,
+        policy_is_unrestricted: bool = False,
+        dns_resolver: Optional[Callable[[str], List[str]]] = None,
+        *,
+        pin: bool = False,
+    ) -> ScopeVerdict:
+        """Synchronous variant of check_destination without event-loop bridges."""
+        verdict = cls.is_in_scope(
+            target, scope=scope, policy_is_unrestricted=policy_is_unrestricted
+        )
+        if not verdict.allowed or not verdict.normalized_target:
+            return verdict
+
+        if cls._parse_ip(verdict.normalized_target) is not None:
+            return verdict
+
+        host = verdict.normalized_target
+        resolved_ips: List[str] = []
+        if dns_resolver is not None:
+            try:
+                resolved_ips = list(dns_resolver(host))
+            except OSError:
+                if not policy_is_unrestricted:
+                    return ScopeVerdict(
+                        allowed=False, reason="UNRESOLVABLE_DOMAIN", normalized_target=host
+                    )
+                return verdict
+        else:
+            try:
+                addr_info = socket.getaddrinfo(host, None)
+                seen: set[str] = set()
+                for entry in addr_info:
+                    ip_str = str(entry[4][0])
+                    if ip_str not in seen:
+                        seen.add(ip_str)
+                        resolved_ips.append(ip_str)
+            except OSError:
+                if not policy_is_unrestricted:
+                    return ScopeVerdict(
+                        allowed=False, reason="UNRESOLVABLE_DOMAIN", normalized_target=host
+                    )
+                return verdict
+
+        if not resolved_ips and not policy_is_unrestricted:
+            return ScopeVerdict(False, "UNRESOLVABLE_DOMAIN", host)
+
+        return cls._evaluate_resolved_ips(
+            resolved_ips=resolved_ips,
+            verdict=verdict,
+            scope=scope,
+            policy_is_unrestricted=policy_is_unrestricted,
+            pin=pin,
+        )
+
+    @classmethod
+    def _evaluate_resolved_ips(
+        cls,
+        resolved_ips: List[str],
+        verdict: ScopeVerdict,
+        scope: Optional[EngagementScope],
+        policy_is_unrestricted: bool,
+        pin: bool,
+    ) -> ScopeVerdict:
         pinned_ip: Optional[str] = None
         warning_verdict: Optional[ScopeVerdict] = None
         for ip_str in resolved_ips:

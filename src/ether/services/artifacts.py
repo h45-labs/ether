@@ -502,6 +502,10 @@ async def ingest_artifact(
     limits: Optional[ArtifactIngestLimits] = None,
     evidence_location: Optional[str] = None,
     interpretation_time: Optional[datetime | str] = None,
+    gateway: Optional[Any] = None,
+    caller: Optional[Any] = None,
+    session_grant: Optional[Any] = None,
+    request_grant: Optional[Any] = None,
 ) -> ArtifactIngestResult:
     """Ingest a bounded untrusted artifact offline into GraphStore and ProvenanceStore (#169)."""
     if provenance_store.store is not store:
@@ -515,6 +519,24 @@ async def ingest_artifact(
         raise PermissionError(f"Actor '{active_auth.actor}' is not authorized to write to graph.")
 
     active_auth.require_session(session_id)
+    if gateway is not None:
+        from ether.schemas.power import Capability
+
+        src_paths = (
+            [source]
+            if isinstance(source, Path)
+            or (isinstance(source, str) and not source.lstrip().startswith(("{", "[")))
+            else []
+        )
+        await gateway.authorize_operation(
+            caller=caller,
+            operation=Capability.EVIDENCE_ADD,
+            session_id=session_id,
+            session_grant=session_grant,
+            request_grant=request_grant,
+            paths=src_paths,
+            requested_output_bytes=active_limits.max_bytes,
+        )
     if await store.is_session_closed(session_id):
         raise SessionSealedError(f"Session '{session_id}' is forensically sealed and closed.")
 
@@ -610,6 +632,10 @@ async def reinterpret_artifact(
     limits: Optional[ArtifactIngestLimits] = None,
     target_session_id: Optional[str] = None,
     interpretation_time: Optional[datetime | str] = None,
+    gateway: Optional[Any] = None,
+    caller: Optional[Any] = None,
+    session_grant: Optional[Any] = None,
+    request_grant: Optional[Any] = None,
 ) -> ReinterpretationResult:
     """Reinterpret a saved artifact as an independently attributable revision (#170).
 
@@ -630,6 +656,27 @@ async def reinterpret_artifact(
 
     if not active_auth.can_write_graph:
         raise PermissionError("Revision storage requires write authorization.")
+    if gateway is not None:
+        from ether.schemas.power import Capability
+
+        src_paths = (
+            [retained_source]
+            if isinstance(retained_source, Path)
+            or (
+                isinstance(retained_source, str)
+                and not retained_source.lstrip().startswith(("{", "["))
+            )
+            else []
+        )
+        await gateway.authorize_operation(
+            caller=caller,
+            operation=Capability.EVIDENCE_ADD,
+            session_id=target_session_id,
+            session_grant=session_grant,
+            request_grant=request_grant,
+            paths=src_paths,
+            requested_output_bytes=active_limits.max_bytes,
+        )
     if target_session_id is not None:
         active_auth.require_session(target_session_id)
         if await store.is_session_closed(target_session_id):

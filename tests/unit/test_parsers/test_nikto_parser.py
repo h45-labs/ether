@@ -96,3 +96,82 @@ async def test_nikto_parse_host_level_findings(adapter):
         assert f.schema_type == "vulnerability.found"
         assert f.pik["host_ip"] == "10.0.0.1"
         assert f.data["severity"] == "info"
+
+
+def test_nikto_build_command_default_target_fallback(adapter):
+    endpoint = WebEndpoint.create(url="http://127.0.0.1:8000")
+    assert adapter.build_command(endpoint, {}) == ["nikto", "-h", "http://127.0.0.1:8000/"]
+
+    service = NetworkService.create(host_ip="10.0.0.5", port=8443, protocol="tcp")
+    assert adapter.build_command(service, {}) == ["nikto", "-h", "10.0.0.5", "-p", "8443"]
+
+
+@pytest.mark.asyncio
+async def test_nikto_parse_modern_method_and_generic_findings(adapter):
+    sample_output = """
+\x1b[32m- Nikto v2.5.0\x1b[0m
+---------------------------------------------------------------------------
++ Target IP:          127.0.0.1
++ Target Hostname:    127.0.0.1
++ Target Port:        8000
++ Start Time:         2026-12-16 03:00:00 (GMT0)
+---------------------------------------------------------------------------
++ Server: Werkzeug/3.0.1 Python/3.12.0
++ GET /: The anti-clickjacking X-Frame-Options header is not present.
++ GET /admin/: Directory indexing found.
++ OPTIONS /: Allowed HTTP Methods: GET, HEAD, POST, OPTIONS .
++ /login.php?next=/admin: Redirect target may be open.
++ The X-Content-Type-Options header is not set.
++ Cookie sessionid created without the httponly flag.
++ Uncommon header 'x-custom-header' found, with contents: dev
++ No CGI Directories found (use '-C all' to force check all possible dirs)
++ 7864 requests: 0 error(s) and 8 item(s) reported on remote host
++ Scan terminated:  0 error(s) and 8 item(s) reported on remote host
++ End Time:           2026-12-16 03:00:02 (GMT0) (2 seconds)
+---------------------------------------------------------------------------
++ 1 host(s) tested
+"""
+    endpoint = WebEndpoint.create(url="http://127.0.0.1:8000")
+    findings = [f async for f in adapter.parse_output(sample_output, endpoint)]
+
+    assert len(findings) == 8
+    descriptions = [f.data.get("description", "") for f in findings]
+    assert any("X-Frame-Options" in d for d in descriptions)
+    assert any("Directory indexing found" in d for d in descriptions)
+    assert any("Allowed HTTP Methods" in d for d in descriptions)
+    assert any("Redirect target may be open" in d for d in descriptions)
+    assert any("X-Content-Type-Options" in d for d in descriptions)
+    assert any("httponly flag" in d for d in descriptions)
+    assert any("x-custom-header" in d for d in descriptions)
+    assert not any(
+        "requests:" in d or "Scan terminated" in d or "No CGI" in d for d in descriptions
+    )
+
+    admin_finding = next(
+        f for f in findings if f.schema_type == "web.vulnerability" and "/admin/" in f.pik["url"]
+    )
+    assert admin_finding.pik["url"] == "http://127.0.0.1:8000/admin/"
+
+    query_finding = next(
+        f
+        for f in findings
+        if f.schema_type == "web.vulnerability" and "/login.php?next=/admin" in f.pik["url"]
+    )
+    assert query_finding.pik["url"] == "http://127.0.0.1:8000/login.php?next=/admin"
+
+
+def test_nikto_sanitize_output_strips_trailers(adapter):
+    raw = """- Nikto v2.5.0
++ Target IP: 127.0.0.1
++ GET /admin/: Directory indexing found.
++ 7864 requests: 0 error(s) and 1 item(s) reported on remote host
++ Scan terminated: 0 error(s) and 1 item(s) reported on remote host
++ 1 host(s) tested
+"""
+    cleaned = adapter.sanitize_output(raw)
+    assert "Directory indexing found" in cleaned
+    assert "Nikto v2.5.0" not in cleaned
+    assert "Target IP:" not in cleaned
+    assert "requests:" not in cleaned
+    assert "Scan terminated:" not in cleaned
+    assert "host(s) tested" not in cleaned

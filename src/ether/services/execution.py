@@ -263,11 +263,14 @@ class SupervisedExecutionService:
             ),
             output_preference=OutputPreference(include_raw=include_raw),
         )
+        active_jobs_fn = getattr(self.exec_sess, "get_active_jobs_count", None)
+        active_jobs_count = active_jobs_fn(session_id) if callable(active_jobs_fn) else None
         try:
             await self.gateway.authorize_request(
                 imm_request,
                 session_grant=session_grant,
                 target_finding=target_finding,
+                active_jobs_count=active_jobs_count,
             )
         except (ActionValidationError, PermissionError):
             return failure(
@@ -547,11 +550,9 @@ class SupervisedExecutionService:
                 operation=Capability.EXECUTE,
                 requested_grant=requested_grant,
             )
-            if session_grant is not None:
-                await self.gateway.validate_action(
-                    action, target_finding=target, session_grant=session_grant
-                )
-            report = await self.gateway.verify_action(action, target_finding=target)
+            report = await self.gateway.verify_action(
+                action, target_finding=target, session_grant=session_grant
+            )
             if not report.is_valid:
                 raise _PipelinePreflightRejected(
                     report,

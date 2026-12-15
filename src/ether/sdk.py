@@ -17,7 +17,7 @@ from ether.graph.query import (
 from ether.graph.store import GraphStore
 from ether.graph.telemetry import GraphTelemetryCompiler
 from ether.registry.registry import ToolRegistry
-from ether.schemas.power import CallerIdentity
+from ether.schemas.power import CallerIdentity, Capability, PermissionGrant
 from ether.services.execution import SupervisedExecutionService
 
 
@@ -58,6 +58,8 @@ class Ether:
         session_id: Optional[str] = None,
         settings: Optional[EtherSettings] = None,
         caller: Optional[CallerIdentity] = None,
+        embedding_engine: Optional[Any] = None,
+        lhost_resolver: Optional[Any] = None,
     ) -> AsyncIterator["Ether"]:
         """Open an initialized Ether SDK session with automatic resource cleanup."""
         cfg = settings or EtherSettings.load(data_dir=data_dir)
@@ -79,13 +81,19 @@ class Ether:
         reg = ToolRegistry(tools_dir=resolved_tools, settings=cfg)
         reg.load_tools()
 
-        store = GraphStore(resolved_db, settings=cfg)
+        store = GraphStore(resolved_db, settings=cfg, embedding_engine=embedding_engine)
         await store.initialize()
         instance: Optional[Ether] = None
         try:
             if session_id is None:
                 _, session_id = await store.get_or_create_default_session()
-            gw = ActionGateway(registry=reg, store=store, policy=gate_policy, settings=cfg)
+            gw = ActionGateway(
+                registry=reg,
+                store=store,
+                policy=gate_policy,
+                settings=cfg,
+                lhost_resolver=lhost_resolver,
+            )
             instance = cls(
                 store=store,
                 registry=reg,
@@ -199,9 +207,19 @@ class Ether:
         limit: Optional[int] = None,
         include_stale: bool = False,
         session_id: Optional[str] = None,
+        caller: Optional[CallerIdentity] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
     ) -> List[Dict[str, Any]]:
         """Query normalized findings from the session graph."""
         sid = session_id or self.session_id or ""
+        await self.gateway.authorize_operation(
+            caller=caller or self.caller,
+            operation=Capability.READ,
+            session_id=sid or None,
+            session_grant=session_grant,
+            request_grant=request_grant,
+        )
         max_rows = limit if limit is not None else self.settings.telemetry.default_query_limit
         if max_rows <= 0:
             return []
@@ -226,9 +244,19 @@ class Ether:
         self,
         include_stale: bool = False,
         session_id: Optional[str] = None,
+        caller: Optional[CallerIdentity] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
     ) -> Dict[str, Any]:
         """Return the full entity graph (nodes and edges) for the session."""
         sid = session_id or self.session_id or ""
+        await self.gateway.authorize_operation(
+            caller=caller or self.caller,
+            operation=Capability.READ,
+            session_id=sid or None,
+            session_grant=session_grant,
+            request_grant=request_grant,
+        )
         # ether-allow-full-load: cold-path full session graph export
         nodes, edges = await self.store.get_graph(sid, include_stale=include_stale)
         return {
@@ -243,9 +271,19 @@ class Ether:
         self,
         action_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        caller: Optional[CallerIdentity] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
     ) -> Dict[str, Any]:
         """Compute set-theoretic graph delta."""
         sid = session_id or self.session_id or ""
+        await self.gateway.authorize_operation(
+            caller=caller or self.caller,
+            operation=Capability.READ,
+            session_id=sid or None,
+            session_grant=session_grant,
+            request_grant=request_grant,
+        )
         compiler = GraphTelemetryCompiler(self.store, sid, execution_session=self.exec_session)
         return await compiler.compute_graph_diff(action_id=action_id)
 
@@ -253,9 +291,19 @@ class Ether:
         self,
         token_budget: Optional[int] = None,
         session_id: Optional[str] = None,
+        caller: Optional[CallerIdentity] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
     ) -> Dict[str, Any]:
         """Compile a token-budgeted telemetry snapshot of the session graph."""
         sid = session_id or self.session_id or ""
+        await self.gateway.authorize_operation(
+            caller=caller or self.caller,
+            operation=Capability.READ,
+            session_id=sid or None,
+            session_grant=session_grant,
+            request_grant=request_grant,
+        )
         compiler = GraphTelemetryCompiler(
             self.store,
             sid,
@@ -269,9 +317,19 @@ class Ether:
         entity_id: str,
         max_depth: int = 10,
         session_id: Optional[str] = None,
+        caller: Optional[CallerIdentity] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
     ) -> Dict[str, Any]:
         """Compute reachable blast radius from a starting entity ID."""
         sid = session_id or self.session_id or ""
+        await self.gateway.authorize_operation(
+            caller=caller or self.caller,
+            operation=Capability.READ,
+            session_id=sid or None,
+            session_grant=session_grant,
+            request_grant=request_grant,
+        )
         if not sid:
             return {
                 "session_id": sid,
@@ -292,3 +350,23 @@ class Ether:
             "reachable_ids": reachable_ids,
             "count": len(reachable_ids),
         }
+
+    async def close_session(
+        self,
+        session_id: Optional[str] = None,
+        *,
+        private_key: Optional[bytes] = None,
+        caller: Optional[CallerIdentity] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
+    ) -> None:
+        """Close and forensically seal a session under gateway Capability.SEAL authorization."""
+        sid = session_id or self.session_id or ""
+        await self.store.close_session(
+            sid,
+            private_key=private_key,
+            gateway=self.gateway,
+            caller=caller or self.caller,
+            session_grant=session_grant,
+            request_grant=request_grant,
+        )

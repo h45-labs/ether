@@ -8,7 +8,7 @@ import shutil
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Literal, Optional, Set, Tuple
+from typing import Any, Callable, List, Literal, Optional, Set, Tuple
 
 from ether.gateway.gate import GatePolicy
 from ether.gateway.scope import EngagementScope, ScopeValidator
@@ -39,22 +39,18 @@ INSTALLATION_HINTS: dict[str, str] = {
 }
 
 
-def _check_destination_sync(target: str, scope: EngagementScope) -> Any:
-    """Run ScopeValidator.check_destination synchronously from preflight checks."""
-    import asyncio
-    import concurrent.futures
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(
-            ScopeValidator.check_destination(target, scope=scope, policy_is_unrestricted=False)
-        )
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(
-            asyncio.run,
-            ScopeValidator.check_destination(target, scope=scope, policy_is_unrestricted=False),
-        ).result()
+def _check_destination_sync(
+    target: str,
+    scope: EngagementScope,
+    dns_resolver: Optional[Callable[[str], List[str]]] = None,
+) -> Any:
+    """Run ScopeValidator.check_destination_sync directly without event-loop bridges."""
+    return ScopeValidator.check_destination_sync(
+        target,
+        scope=scope,
+        policy_is_unrestricted=False,
+        dns_resolver=dns_resolver,
+    )
 
 
 def get_tool_target_guidance(tool_name: str) -> str:
@@ -256,11 +252,13 @@ class PreflightVerifier:
         wordlists_dir: Optional[str] = None,
         policy: GatePolicy = GatePolicy.SAFE,
         scope: Optional[EngagementScope] = None,
+        dns_resolver: Optional[Callable[[str], List[str]]] = None,
     ):
         self.registry = registry
         self.wordlists_dir = wordlists_dir
         self.policy = policy
         self.scope = scope if scope is not None else EngagementScope()
+        self.dns_resolver = dns_resolver
 
     def verify(
         self,
@@ -562,7 +560,9 @@ class PreflightVerifier:
 
             # Unified ScopeValidator SSRF / Loopback / DNS / Scope Protection
             if target:
-                verdict = _check_destination_sync(target, self.scope)
+                verdict = _check_destination_sync(
+                    target, self.scope, dns_resolver=self.dns_resolver
+                )
                 if not verdict.allowed:
                     if verdict.reason == "BLOCKED_LOOPBACK_UNAUTHORIZED":
                         report.issues.append(

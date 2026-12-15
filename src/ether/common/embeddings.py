@@ -118,23 +118,21 @@ class OnnxVectorEmbeddingEngine(VectorEmbeddingEngine):
         return super().embed_text(text)
 
 
-_default_engine: Optional[VectorEmbeddingEngine] = None
+def create_embedding_engine(model_path: Optional[str] = None) -> VectorEmbeddingEngine:
+    """Create a fresh, isolated VectorEmbeddingEngine instance."""
+    import os
+
+    mpath = model_path or os.environ.get("ETHER_ONNX_MODEL_PATH")
+    if mpath and os.path.exists(mpath):
+        try:
+            import onnxruntime  # noqa: F401
+
+            return OnnxVectorEmbeddingEngine(model_path=mpath)
+        except ImportError:
+            return VectorEmbeddingEngine()
+    return VectorEmbeddingEngine()
 
 
 def get_embedding_engine(model_path: Optional[str] = None) -> VectorEmbeddingEngine:
-    """Retrieve or initialize the global VectorEmbeddingEngine singleton."""
-    global _default_engine
-    if _default_engine is None:
-        import os
-
-        mpath = model_path or os.environ.get("ETHER_ONNX_MODEL_PATH")
-        if mpath and os.path.exists(mpath):
-            try:
-                import onnxruntime  # noqa: F401
-
-                _default_engine = OnnxVectorEmbeddingEngine(model_path=mpath)
-            except ImportError:
-                _default_engine = VectorEmbeddingEngine()
-        else:
-            _default_engine = VectorEmbeddingEngine()
-    return _default_engine
+    """Create and return a VectorEmbeddingEngine instance."""
+    return create_embedding_engine(model_path=model_path)

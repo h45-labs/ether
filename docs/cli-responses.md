@@ -8,16 +8,18 @@ Preview verifies the manifest digest in the bundled lock and reads the configure
 
 Execution shorthand stays disabled pending the typed argument and denial checks in #68 and #180. Unknown and ambiguous requests fail without dispatch.
 
-## Execution responses
+## Unified CLI responses
 
-The following conventions cover `run` and early CLI errors. Existing data commands retain their command-specific payloads, including arrays. Built-in help and version output remain human-readable.
+The following conventions cover all CLI commands (execution, pipeline, diagnostics, and data/management commands). Built-in `--help` and `--version` output remain human-readable.
 
 | Mode | Standard output | Standard error |
 | --- | --- | --- |
-| Default | Progress, streamed output and summary | Errors and remediation |
-| Quiet (`-q`) | Suppresses progress and informational banners | Concise errors |
-| JSON (`-j`) | One JSON object | Diagnostics and progress |
+| Default | Progress, streamed output, tables, and summaries | Errors and remediation |
+| Quiet (`-q`) | Suppresses progress, tables, and informational banners | Concise errors (no remedy banner) |
+| JSON (`-j` / `--json`) | One JSON object (`is_error`, `status`, `exit_code`, plus command fields) | Diagnostics and progress |
 | JSON and quiet | One JSON object | Errors only |
+
+List commands (`tool list`, `tool search`, `session list`, `graph list-nodes`, `graph search`, `graph belief`, `ps`) return a single JSON object with `is_error`, `status` (`"ok"` or `"empty"`), `exit_code`, `total`, and a named array field (`tools`, `sessions`, `nodes`, `results`, `beliefs`, `actions`) rather than a bare top-level JSON array.
 
 | Exit | Meaning |
 | --- | --- |

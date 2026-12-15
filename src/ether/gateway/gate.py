@@ -6,10 +6,23 @@ import json
 import re
 from collections import deque
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Deque,
+    Dict,
+    FrozenSet,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from ether.common.exceptions import EtherError
-from ether.gateway.network import get_lhost_info
+from ether.gateway.network import LhostResolver, get_lhost_info
 from ether.gateway.scope import (
     METADATA_HOSTNAMES,
     METADATA_IPS,
@@ -211,6 +224,7 @@ class ActionGateway:
         gate_mode: Optional[GateMode] = None,
         deployment_grant: Optional[PermissionGrant] = None,
         policy_version: str = POLICY_VERSION,
+        lhost_resolver: Optional[Callable[[], Tuple[Optional[str], Optional[str]]]] = None,
     ):
         self.registry = registry
         self.store = store
@@ -222,7 +236,11 @@ class ActionGateway:
         self.isolation_verified = False
         self.policy_version = policy_version
         self._explicit_deployment_grant = deployment_grant
+        self._lhost_resolver: Callable[[], Tuple[Optional[str], Optional[str]]] = (
+            lhost_resolver if lhost_resolver is not None else LhostResolver()
+        )
         self._audit_log: Deque[AuthorizationAuditRecord] = deque(maxlen=1000)
+        self._session_request_counts: Dict[str, int] = {}
         if scope is not None:
             self.scope = scope
         elif settings is not None:
@@ -366,6 +384,211 @@ class ActionGateway:
                 )
         return effective
 
+    @staticmethod
+    def _validate_paths_against_grant(
+        paths: Sequence[Union[str, Path]],
+        allowed_paths: Optional[FrozenSet[str]],
+    ) -> None:
+        """Enforce non-widening allowed_paths ceiling without following symlinks."""
+        if allowed_paths is None:
+            return
+        if not allowed_paths:
+            raise ActionValidationError("No allowed_paths configured for file access.")
+        roots = [Path(r).resolve(strict=False) for r in allowed_paths]
+        for raw in paths:
+            candidate = Path(raw)
+            cur = candidate
+            while True:
+                if cur.is_symlink():
+                    raise ActionValidationError(f"Symlink path component '{cur}' is not permitted.")
+                parent = cur.parent
+                if parent == cur:
+                    break
+                if cur.name in ("tmp", "var", "home", "Users") and parent == Path("/"):
+                    break
+                cur = parent
+            resolved = candidate.resolve(strict=False)
+            if not any(resolved == root or root in resolved.parents for root in roots):
+                raise ActionValidationError(f"Path '{raw}' is outside allowed_paths ceiling.")
+
+    def _check_quotas(
+        self,
+        effective_grant: PermissionGrant,
+        *,
+        session_id: Optional[str],
+        requested_timeout_seconds: Optional[float] = None,
+        requested_output_bytes: Optional[int] = None,
+        active_jobs_count: Optional[int] = None,
+        require_timeout_if_bounded: bool = False,
+    ) -> None:
+        """Validate execution and resource quotas against effective_grant ceilings."""
+        if effective_grant.max_timeout_seconds is not None:
+            if (require_timeout_if_bounded and requested_timeout_seconds is None) or (
+                requested_timeout_seconds is not None
+                and requested_timeout_seconds > effective_grant.max_timeout_seconds
+            ):
+                raise ActionValidationError(
+                    f"Requested timeout {requested_timeout_seconds}s exceeds ceiling "
+                    f"{effective_grant.max_timeout_seconds}s."
+                )
+        if (
+            effective_grant.max_output_bytes is not None
+            and requested_output_bytes is not None
+            and requested_output_bytes > effective_grant.max_output_bytes
+        ):
+            raise ActionValidationError(
+                f"Requested output size {requested_output_bytes} exceeds ceiling "
+                f"{effective_grant.max_output_bytes} bytes."
+            )
+        if (
+            effective_grant.max_concurrent_jobs is not None
+            and active_jobs_count is not None
+            and active_jobs_count >= effective_grant.max_concurrent_jobs
+        ):
+            raise ActionValidationError(
+                f"Active jobs {active_jobs_count} reached concurrency ceiling "
+                f"{effective_grant.max_concurrent_jobs}."
+            )
+        if effective_grant.max_requests_per_session is not None:
+            if not session_id:
+                raise ActionValidationError(
+                    "Session ID required to enforce per-session request quota."
+                )
+            used = self._session_request_counts.get(session_id, 0)
+            if used >= effective_grant.max_requests_per_session:
+                raise ActionValidationError(
+                    f"Session '{session_id}' exceeded request quota "
+                    f"({effective_grant.max_requests_per_session})."
+                )
+
+    def _consume_session_quota(self, session_id: Optional[str]) -> None:
+        if session_id:
+            self._session_request_counts[session_id] = (
+                self._session_request_counts.get(session_id, 0) + 1
+            )
+
+    async def authorize_operation(
+        self,
+        *,
+        caller: Optional[CallerIdentity],
+        operation: Capability,
+        session_id: Optional[str] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
+        requested_gate_mode: Optional[GateMode] = None,
+        tool_name: Optional[str] = None,
+        target: Optional[str] = None,
+        paths: Sequence[Union[str, Path]] = (),
+        requested_timeout_seconds: Optional[float] = None,
+        requested_output_bytes: Optional[int] = None,
+        active_jobs_count: Optional[int] = None,
+        record_quota_usage: bool = True,
+    ) -> Tuple[PermissionGrant, AuthorizationAuditRecord]:
+        """Authorize any capability boundary (read, discovery, evidence, export, seal, admin, execute)."""
+        audit_caller = caller or CallerIdentity.unverified(
+            principal_id="missing-caller",
+            interface=InterfaceType.INTERNAL,
+            principal_type=PrincipalType.AGENT,
+        )
+
+        def _fail(msg: str) -> ActionValidationError:
+            self._record_audit(
+                caller=audit_caller,
+                operation=operation,
+                allowed=False,
+                reason=msg,
+                validation_passed=False,
+                tool_name=tool_name,
+                session_id=session_id,
+            )
+            return ActionValidationError(msg)
+
+        if (
+            self.gate_mode == GateMode.ISOLATED or requested_gate_mode == GateMode.ISOLATED
+        ) and not self.isolation_verified:
+            raise _fail("Isolated execution mode is unavailable until independently verified.")
+
+        if caller is None:
+            raise _fail("Missing verified caller identity.")
+        if not caller.is_verified:
+            if caller.is_remote:
+                raise _fail("Unauthenticated or local-trust remote request rejected.")
+            raise _fail("Unverified or unauthenticated caller identity.")
+
+        effective_grant = self.derive_effective_grant(
+            caller,
+            session_id=session_id,
+            session_grant=session_grant,
+            request_grant=request_grant,
+        )
+        if (
+            self.policy == GatePolicy.UNRESTRICTED
+            or self.gate_mode == GateMode.OPERATOR
+            or requested_gate_mode == GateMode.OPERATOR
+        ) and not effective_grant.allow_unrestricted_mode:
+            raise _fail(
+                f"Caller '{caller.principal_id}' is not authorized for operator/unrestricted mode."
+            )
+
+        if operation not in effective_grant.operations:
+            raise _fail(f"Caller '{caller.principal_id}' lacks capability '{operation.value}'.")
+        if effective_grant.allowed_sessions is not None and (
+            not session_id or session_id not in effective_grant.allowed_sessions
+        ):
+            raise _fail(f"Session '{session_id}' is outside caller's authorized session ceiling.")
+        if (
+            tool_name is not None
+            and effective_grant.allowed_tools is not None
+            and tool_name not in effective_grant.allowed_tools
+        ):
+            raise _fail(f"Tool '{tool_name}' is outside caller's authorized tool ceiling.")
+
+        if target is not None:
+            if (
+                effective_grant.allowed_destinations is not None
+                and target not in effective_grant.allowed_destinations
+            ):
+                raise _fail("Destination outside permission ceiling.")
+            if effective_grant.allowed_cidrs:
+                verdict = await ScopeValidator.check_destination(
+                    str(target),
+                    scope=EngagementScope(allowed_cidrs=list(effective_grant.allowed_cidrs)),
+                )
+                if not verdict.allowed:
+                    raise _fail(f"Destination outside permission CIDR ceiling ({verdict.reason}).")
+
+        if paths:
+            try:
+                self._validate_paths_against_grant(paths, effective_grant.allowed_paths)
+            except ActionValidationError as exc:
+                raise _fail(str(exc)) from exc
+
+        try:
+            self._check_quotas(
+                effective_grant,
+                session_id=session_id,
+                requested_timeout_seconds=requested_timeout_seconds,
+                requested_output_bytes=requested_output_bytes,
+                active_jobs_count=active_jobs_count,
+                require_timeout_if_bounded=False,
+            )
+        except ActionValidationError as exc:
+            raise _fail(str(exc)) from exc
+
+        if record_quota_usage and effective_grant.max_requests_per_session is not None:
+            self._consume_session_quota(session_id)
+
+        record = self._record_audit(
+            caller=caller,
+            operation=operation,
+            allowed=True,
+            reason="authorized",
+            validation_passed=True,
+            tool_name=tool_name,
+            session_id=session_id,
+        )
+        return effective_grant, record
+
     def preflight_verify(
         self,
         tool_name: str,
@@ -407,7 +630,11 @@ class ActionGateway:
         return str(action.target_entity_id or action.params.get("target") or "")
 
     async def verify_action(
-        self, action: ActionRequest, *, target_finding: Optional[BaseFinding] = None
+        self,
+        action: ActionRequest,
+        *,
+        target_finding: Optional[BaseFinding] = None,
+        session_grant: Optional[PermissionGrant] = None,
     ):
         """Validate an action request returning a structured PreflightReport rather than raising exceptions."""
         from ether.gateway.preflight import PreflightIssue, PreflightVerifier
@@ -435,9 +662,11 @@ class ActionGateway:
 
         try:
             if target_finding is None:
-                await self.validate_action(action)
+                await self.validate_action(action, session_grant=session_grant)
             else:
-                await self.validate_action(action, target_finding=target_finding)
+                await self.validate_action(
+                    action, target_finding=target_finding, session_grant=session_grant
+                )
         except ActionValidationError as e:
             report.issues.append(
                 PreflightIssue(
@@ -560,6 +789,10 @@ class ActionGateway:
         resolved["WORDLIST"] = str(resolve_wordlist(DEFAULT_WORDLIST_NAME))
         return resolved
 
+    def resolve_variables(self, pik: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Resolve entity variables using this gateway instance's isolated LHOST resolver."""
+        return self.resolve_entity_variables(pik=pik, lhost_resolver=self._lhost_resolver)
+
     @staticmethod
     def interpolate_variables(text: str, variables: Dict[str, Any]) -> str:
         """Replace $VAR placeholders in command text with resolved values."""
@@ -569,12 +802,34 @@ class ActionGateway:
                 text = text.replace(placeholder, str(val))
         return text
 
+    def validate_adapter_extra_args(self, tool_name: str, extra_args: Sequence[str]) -> None:
+        """Validate adapter-added framing arguments against manifest [flags].allowed under SAFE policy."""
+        from ether.gateway.flags import FlagFirewall, FlagFirewallError
+
+        tool_data = self.registry.get_tool(tool_name)
+        tool_manifest = tool_data.get("manifest") if isinstance(tool_data, dict) else None
+        flags_cfg = getattr(tool_manifest, "flags", None) if tool_manifest is not None else None
+        raw_allowed = getattr(flags_cfg, "allowed", None) if flags_cfg is not None else None
+        if not isinstance(raw_allowed, (list, tuple, set, frozenset)):
+            raise PermissionError(
+                f"Adapter '{tool_name}' introduced unauthorized extra arguments without a manifest [flags].allowed contract."
+            )
+        try:
+            FlagFirewall(registry=self.registry).validate_arguments(
+                tool_name, list(extra_args), GatePolicy.SAFE
+            )
+        except FlagFirewallError as exc:
+            raise PermissionError(
+                f"Adapter '{tool_name}' introduced unauthorized extra arguments: {exc}"
+            ) from exc
+
     async def authorize_request(
         self,
         request: ImmutableExecutionRequest,
         *,
         session_grant: Optional[PermissionGrant] = None,
         target_finding: Optional[BaseFinding] = None,
+        active_jobs_count: Optional[int] = None,
     ) -> Tuple[PermissionGrant, AuthorizationAuditRecord]:
         """Authorize an ImmutableExecutionRequest and return the effective grant and audit record."""
         if (
@@ -653,7 +908,10 @@ class ActionGateway:
             output_preference=request.output_preference,
         )
         await self.validate_action(
-            action, target_finding=target_finding, session_grant=session_grant
+            action,
+            target_finding=target_finding,
+            session_grant=session_grant,
+            active_jobs_count=active_jobs_count,
         )
         return effective_grant, self._audit_log[-1]
 
@@ -663,6 +921,7 @@ class ActionGateway:
         *,
         target_finding: Optional[BaseFinding] = None,
         session_grant: Optional[PermissionGrant] = None,
+        active_jobs_count: Optional[int] = None,
     ) -> bool:
         """Validate an action request against caller trust, policy ceilings, registry, and store state.
 
@@ -731,13 +990,20 @@ class ActionGateway:
             raise _fail(
                 f"Session '{action.session_id}' is outside caller's authorized session ceiling."
             )
-        if effective_grant.max_timeout_seconds is not None and (
-            action.timeout_seconds is None
-            or action.timeout_seconds > effective_grant.max_timeout_seconds
-        ):
-            raise _fail(
-                f"Requested timeout {action.timeout_seconds}s exceeds ceiling {effective_grant.max_timeout_seconds}s."
+        requested_output_bytes = (
+            action.output_preference.max_bytes if action.output_preference is not None else None
+        )
+        try:
+            self._check_quotas(
+                effective_grant,
+                session_id=str(action.session_id),
+                requested_timeout_seconds=action.timeout_seconds,
+                requested_output_bytes=requested_output_bytes,
+                active_jobs_count=active_jobs_count,
+                require_timeout_if_bounded=True,
             )
+        except ActionValidationError as quota_err:
+            raise _fail(str(quota_err)) from quota_err
         # 1. Normalize flags and enforce metacharacter + destination/scope checks
         flags_val = action.params.get("flags", "") if action.params else ""
         flags_seq: Optional[Tuple[str, ...]] = None
@@ -938,6 +1204,9 @@ class ActionGateway:
                 f"Tool '{action.tool_name}' does not accept input type '{target_schema}'. "
                 f"Accepted types: {', '.join(accepted_inputs)}"
             )
+
+        if effective_grant.max_requests_per_session is not None:
+            self._consume_session_quota(str(action.session_id))
 
         self._record_audit(
             caller=audit_caller,

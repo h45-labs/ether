@@ -63,8 +63,19 @@ class EtherMCPServer(MCPServer):
         self._remote_transport_active = False
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
-        """Translate protocol and handler failures without returning exception text."""
+        """Enforce centralized RBAC/session policy and translate handler failures."""
         try:
+            from ether.mcp.security import authorize_mcp_operation, resolve_tool_operation
+
+            args_map = arguments if isinstance(arguments, dict) else {}
+            required_op = resolve_tool_operation(name, args_map)
+            raw_session_id = args_map.get("session_id")
+            session_id = str(raw_session_id) if raw_session_id else None
+            authorize_mcp_operation(
+                required_op,
+                remote_transport_active=self._remote_transport_active,
+                session_id=session_id,
+            )
             return await super().call_tool(name, arguments, context)
         except Exception as exc:
             cause = exc.__cause__ or exc
@@ -773,17 +784,21 @@ def create_mcp_server(
             name: Session name (for 'create').
             session_id: Target session ID (for 'info').
         """
-        if action == "list":
-            from ether.mcp.security import (
-                OperationType,
-                authorize_mcp_operation,
-                get_current_auth_context,
-            )
+        from ether.mcp.security import (
+            AuthError,
+            authorize_mcp_operation,
+            get_current_auth_context,
+            resolve_tool_operation,
+        )
 
-            authorize_mcp_operation(
-                OperationType.GRAPH_QUERY,
-                remote_transport_active=server._remote_transport_active,
-            )
+        required_op = resolve_tool_operation("manage_session", {"action": action})
+        authorize_mcp_operation(
+            required_op,
+            remote_transport_active=server._remote_transport_active,
+            session_id=session_id,
+        )
+
+        if action == "list":
             all_sessions = await store.list_all_sessions()
             auth_ctx = get_current_auth_context()
             if auth_ctx is not None and auth_ctx.allowed_sessions is not None:
@@ -797,17 +812,6 @@ def create_mcp_server(
                 }
             )
         elif action == "create":
-            from ether.mcp.security import (
-                AuthError,
-                OperationType,
-                authorize_mcp_operation,
-                get_current_auth_context,
-            )
-
-            authorize_mcp_operation(
-                OperationType.SESSION_MUTATE,
-                remote_transport_active=server._remote_transport_active,
-            )
             auth_ctx = get_current_auth_context()
             if auth_ctx is not None and auth_ctx.allowed_sessions is not None:
                 raise AuthError(
@@ -830,11 +834,7 @@ def create_mcp_server(
                 }
             )
         elif action == "info":
-            from ether.mcp.security import OperationType
-
-            _caller, sess_id = await _authorize_and_resolve_session(
-                OperationType.GRAPH_QUERY, session_id
-            )
+            _caller, sess_id = await _authorize_and_resolve_session(required_op, session_id)
             sess_data = await store.get_session(sess_id)
             async with store.read_snapshot() as db:
                 total_nodes = await count_session_nodes(db, session_id=sess_id)

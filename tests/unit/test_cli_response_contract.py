@@ -298,3 +298,218 @@ def test_cli_pipeline_error_contracts(tmp_path, capsys):
         assert auth_payload["correlation_id"] == "11111111-1111-4111-8111-111111111111"
         assert auth_payload["next_step"]
         assert auth_out.err == ""
+
+
+def _assert_json_success(capsys, *, expected_status=None):
+    streams = capsys.readouterr()
+    assert streams.err == ""
+    payload = json.loads(streams.out)
+    assert isinstance(payload, dict)
+    assert payload["is_error"] is False
+    assert payload["exit_code"] == EXIT_SUCCESS
+    if expected_status is not None:
+        assert payload["status"] == expected_status
+    else:
+        assert payload["status"]
+    return payload
+
+
+def _assert_json_error(capsys, *, expected_exit, expected_code=None, quiet=False):
+    streams = capsys.readouterr()
+    if quiet:
+        assert streams.err == ""
+    payload = json.loads(streams.out)
+    assert isinstance(payload, dict)
+    assert payload["is_error"] is True
+    assert payload["status"] == "error"
+    assert payload["exit_code"] == expected_exit
+    assert payload["code"]
+    assert payload["error"]
+    assert payload["message"]
+    assert payload["next_step"]
+    if expected_code is not None:
+        assert payload["code"] == expected_code
+    return payload
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "cmd,expected_key",
+    [
+        (["config", "show"], "_meta"),
+        (["config", "path"], "config_path"),
+        (["doctor"], "healthy"),
+        (["tool", "list"], "tools"),
+        (["tool", "search", "nmap"], "tools"),
+        (["tool", "info", "nmap"], "name"),
+        (["session", "list"], "sessions"),
+        (["telemetry", "health"], "open_fds"),
+        (["logs"], "lines"),
+        (["logs", "--crashes"], "status"),
+    ],
+)
+def test_cli_data_commands_human_quiet_json_contract(tmp_path, capsys, cmd, expected_key):
+    db_path = str(tmp_path / "contract.db")
+    opts = ["--data-dir", str(tmp_path), "--db", db_path]
+
+    # Human mode
+    assert main([*opts, *cmd]) == EXIT_SUCCESS
+    human = capsys.readouterr()
+    assert human.out != ""
+    assert human.err == ""
+
+    # Quiet mode suppresses stdout and stderr on success
+    assert main([*opts, "-q", *cmd]) == EXIT_SUCCESS
+    quiet = capsys.readouterr()
+    assert quiet.out == ""
+    assert quiet.err == ""
+
+    # JSON mode emits one JSON object on stdout
+    assert main([*opts, "-j", *cmd]) == EXIT_SUCCESS
+    payload = _assert_json_success(capsys)
+    assert expected_key in payload
+
+    # JSON + Quiet emits one JSON object on stdout and empty stderr
+    assert main([*opts, "-j", "-q", *cmd]) == EXIT_SUCCESS
+    payload_jq = _assert_json_success(capsys)
+    assert expected_key in payload_jq
+
+
+@pytest.mark.fast
+def test_cli_session_ops_graph_drift_telemetry_contracts(tmp_path, capsys):
+    db_path = str(tmp_path / "ops_contract.db")
+    opts = ["--data-dir", str(tmp_path), "--db", db_path]
+
+    # 1. session create + use + status + ps (empty) + report + kill + close
+    assert main([*opts, "-j", "session", "create", "ContractSess"]) == EXIT_SUCCESS
+    sess_payload = _assert_json_success(capsys, expected_status="ok")
+    sess_id = sess_payload["session_id"]
+
+    assert main([*opts, "-q", "session", "use", sess_id]) == EXIT_SUCCESS
+    quiet = capsys.readouterr()
+    assert quiet.out == "" and quiet.err == ""
+
+    for cmd, key, expected_status in [
+        (["status"], "total_nodes", "active"),
+        (["ps"], "actions", "empty"),
+        (["report"], "nodes", "active"),
+        (["report", "--format", "json"], "nodes", "active"),
+        (["graph", "list-nodes"], "nodes", "empty"),
+        (["graph", "tree"], "nodes", "empty"),
+        (["graph", "belief", sess_id], "beliefs", "empty"),
+        (["graph", "crown-jewels", sess_id], "crown_jewels", "empty"),
+        (["graph", "search", sess_id, "nothing"], "results", "empty"),
+        (["graph", "attack-path", sess_id, "n1", "n2"], "path", "empty"),
+        (["graph", "blast-radius", sess_id, "n1"], "affected_entity_ids", "empty"),
+        (["graph", "prune", sess_id], "pruned_nodes", "empty"),
+        (["session", "verify-audit", sess_id], "entries", "empty"),
+        (["telemetry", "snapshot", sess_id], "graph_summary", "ok"),
+        (["telemetry", "diff", sess_id, "--baseline", "2020-01-01T00:00:00"], "session_id", "ok"),
+    ]:
+        assert main([*opts, "-j", "-q", *cmd]) == EXIT_SUCCESS
+        p = _assert_json_success(capsys, expected_status=expected_status)
+        assert key in p
+
+        # Quiet mode on these commands suppresses stdout (except explicit --format json / telemetry)
+        if cmd[0] != "telemetry" and "--format" not in cmd:
+            assert main([*opts, "-q", *cmd]) == EXIT_SUCCESS
+            q = capsys.readouterr()
+            assert q.out == "" and q.err == ""
+
+    # 2. drift export-baseline + drift audit
+    baseline_path = str(tmp_path / "baseline.json")
+    assert (
+        main([*opts, "-j", "drift", "export-baseline", sess_id, "--out", baseline_path])
+        == EXIT_SUCCESS
+    )
+    _assert_json_success(capsys, expected_status="ok")
+
+    assert (
+        main([*opts, "-j", "drift", "audit", sess_id, "--baseline", baseline_path]) == EXIT_SUCCESS
+    )
+    _assert_json_success(capsys, expected_status="ok")
+
+    # 3. graph export + import
+    export_path = str(tmp_path / "graph_export.json")
+    assert main([*opts, "-j", "graph", "export", sess_id, "-o", export_path]) == EXIT_SUCCESS
+    _assert_json_success(capsys, expected_status="ok")
+
+    assert main([*opts, "-j", "graph", "import", export_path, "-s", sess_id]) == EXIT_SUCCESS
+    _assert_json_success(capsys, expected_status="empty")
+
+    # 4. kill + session close
+    assert main([*opts, "-j", "kill", "act-123"]) == EXIT_SUCCESS
+    _assert_json_success(capsys, expected_status="ok")
+
+    assert main([*opts, "-j", "session", "close", sess_id]) == EXIT_SUCCESS
+    _assert_json_success(capsys, expected_status="CLOSED")
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "cmd,expected_exit,expected_code",
+    [
+        (["tool", "info", "nonexistent_tool_xyz"], EXIT_MISSING_DEP, "BINARY_MISSING"),
+        (["session", "use", "nonexistent-session-id"], EXIT_RUNTIME_ERROR, "INVALID_ARGUMENT"),
+        (
+            ["graph", "import", "/nonexistent/path/export.json"],
+            EXIT_RUNTIME_ERROR,
+            "INVALID_ARGUMENT",
+        ),
+        (["telemetry", "diff", "sess-1"], EXIT_USAGE_ERROR, "INVALID_ARGUMENT"),
+        (["mcp", "--transport", "sse", "--host", "0.0.0.0"], EXIT_RUNTIME_ERROR, "SCOPE_BLOCKED"),
+    ],
+)
+def test_cli_data_commands_error_contracts(tmp_path, capsys, cmd, expected_exit, expected_code):
+    opts = ["--data-dir", str(tmp_path), "--db", str(tmp_path / "err.db")]
+
+    # Human error: empty stdout, Remedy on stderr
+    assert main([*opts, *cmd]) == expected_exit
+    human = capsys.readouterr()
+    assert human.out == ""
+    assert human.err != ""
+    assert "Remedy:" in human.err
+
+    # Quiet error: empty stdout, concise stderr without Remedy
+    assert main([*opts, "-q", *cmd]) == expected_exit
+    quiet = capsys.readouterr()
+    assert quiet.out == ""
+    assert quiet.err != ""
+    assert "Remedy:" not in quiet.err
+
+    # JSON + Quiet error: single JSON error object on stdout, empty stderr
+    assert main([*opts, "-j", "-q", *cmd]) == expected_exit
+    _assert_json_error(capsys, expected_exit=expected_exit, expected_code=expected_code, quiet=True)
+
+
+@pytest.mark.fast
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        ["drift", "export-baseline"],
+        ["drift", "audit", "sess-1"],
+        ["telemetry", "snapshot"],
+        ["kill"],
+    ],
+)
+def test_cli_missing_required_arg_json_error_contracts(tmp_path, capsys, cmd):
+    opts = ["--data-dir", str(tmp_path), "--db", str(tmp_path / "err.db")]
+    assert main([*opts, "-j", "-q", *cmd]) == EXIT_USAGE_ERROR
+    _assert_json_error(
+        capsys, expected_exit=EXIT_USAGE_ERROR, expected_code="INVALID_ARGUMENT", quiet=False
+    )
+
+
+@pytest.mark.fast
+def test_cli_config_init_overwrite_rejection_contract(tmp_path, capsys):
+    opts = ["--data-dir", str(tmp_path), "--db", str(tmp_path / "cfg.db")]
+
+    assert main([*opts, "-j", "-q", "config", "init"]) == EXIT_SUCCESS
+    payload = _assert_json_success(capsys, expected_status="ok")
+    assert payload["created"] is True
+
+    # Second init without --force is rejected with structured JSON error
+    assert main([*opts, "-j", "-q", "config", "init"]) == EXIT_RUNTIME_ERROR
+    _assert_json_error(
+        capsys, expected_exit=EXIT_RUNTIME_ERROR, expected_code="INVALID_ARGUMENT", quiet=True
+    )

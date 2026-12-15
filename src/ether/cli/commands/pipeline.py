@@ -3,8 +3,12 @@
 from typing import Any
 
 from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, EXIT_USAGE_ERROR, CliContext
-from ether.cli.formatters import print_json
-from ether.cli.output import emit_error_response, emit_json_response
+from ether.cli.output import (
+    context_modes,
+    emit_error_response,
+    emit_json_response,
+    emit_success_response,
+)
 from ether.gateway.gate import ActionGateway, GatePolicy
 from ether.services.execution import SupervisedExecutionService
 
@@ -72,11 +76,17 @@ async def handle_pipeline_run(args: Any, context: CliContext) -> int:
                 )
             return exit_code
 
-    print_json(
+    is_json, is_quiet = context_modes(context)
+    emit_success_response(
         {
             "expression": expression,
             "count": result["total_findings"],
             "findings": result["findings"],
-        }
+        },
+        human_text=f"[*] Pipeline completed ({result['total_findings']} finding(s)).",
+        status="completed",
+        exit_code=EXIT_SUCCESS,
+        is_json=is_json,
+        is_quiet=is_quiet,
     )
     return EXIT_SUCCESS

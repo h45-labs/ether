@@ -532,6 +532,10 @@ async def export_session_evidence_summary(
     extra_import_ids: Sequence[str] = (),
     extra_revision_ids: Sequence[str] = (),
     now: Optional[datetime] = None,
+    gateway: Optional[Any] = None,
+    caller: Optional[Any] = None,
+    session_grant: Optional[Any] = None,
+    request_grant: Optional[Any] = None,
 ) -> SessionEvidenceSummaryExport:
     """Build (and optionally write) a redacted, session-scoped offline evidence summary."""
     auth.require_export()
@@ -547,6 +551,22 @@ async def export_session_evidence_summary(
         auth.validate_path(out)
         if out.is_symlink() or out.exists():
             raise FileExistsError(f"Refusing to overwrite or follow existing output path: {out}")
+
+    if gateway is not None:
+        from ether.schemas.power import Capability
+
+        auth_paths = [resolved_evidence_dir]
+        if output_path is not None:
+            auth_paths.append(Path(output_path))
+        await gateway.authorize_operation(
+            caller=caller,
+            operation=Capability.EXPORT,
+            session_id=session_id,
+            session_grant=session_grant,
+            request_grant=request_grant,
+            paths=auth_paths,
+            requested_output_bytes=max_excerpt_chars if include_redacted_excerpts else None,
+        )
 
     session = await store.get_session(session_id)
     if session is None:
@@ -664,6 +684,10 @@ async def preview_session_retention(
     data_dir: Optional[str] = None,
     evidence_dir: Optional[Path] = None,
     now: Optional[datetime] = None,
+    gateway: Optional[Any] = None,
+    caller: Optional[Any] = None,
+    session_grant: Optional[Any] = None,
+    request_grant: Optional[Any] = None,
 ) -> RetentionPreviewResult:
     """Read-only preview of evidence retention eligibility for a session (#173)."""
     auth.require_preview()
@@ -672,6 +696,17 @@ async def preview_session_retention(
     resolved_evidence_dir = _resolve_validated_evidence_dir(
         session_id, auth=auth, data_dir=data_dir, evidence_dir=evidence_dir
     )
+    if gateway is not None:
+        from ether.schemas.power import Capability
+
+        await gateway.authorize_operation(
+            caller=caller,
+            operation=Capability.READ,
+            session_id=session_id,
+            session_grant=session_grant,
+            request_grant=request_grant,
+            paths=[resolved_evidence_dir],
+        )
 
     session = await store.get_session(session_id)
     if session is None:
@@ -748,6 +783,10 @@ async def expire_session_evidence(
     action_ids: Optional[Sequence[str]] = None,
     now: Optional[datetime] = None,
     dry_run: bool = False,
+    gateway: Optional[Any] = None,
+    caller: Optional[Any] = None,
+    session_grant: Optional[Any] = None,
+    request_grant: Optional[Any] = None,
 ) -> EvidenceExpiryResult:
     """Explicitly expire eligible raw evidence payloads for a CLOSED session with audit (#173).
 
@@ -760,6 +799,17 @@ async def expire_session_evidence(
     resolved_evidence_dir = _resolve_validated_evidence_dir(
         session_id, auth=auth, data_dir=data_dir, evidence_dir=evidence_dir
     )
+    if gateway is not None:
+        from ether.schemas.power import Capability
+
+        await gateway.authorize_operation(
+            caller=caller,
+            operation=Capability.ADMIN,
+            session_id=session_id,
+            session_grant=session_grant,
+            request_grant=request_grant,
+            paths=[resolved_evidence_dir],
+        )
 
     session = await store.get_session(session_id)
     if session is None:
