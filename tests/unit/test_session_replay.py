@@ -175,6 +175,8 @@ async def test_replay_session_isolation():
         await source_store.upsert_finding(s1, NetworkHost.create(ip="10.1.0.1"))
         await source_store.upsert_finding(s2, NetworkHost.create(ip="10.2.0.1"))
 
+        await source_store.log_audit_event(s1, "evidence.expiry_denied", "fixture", "DENIED")
+        await source_store.log_audit_event(s1, "evidence.expired", "fixture", "EXPIRED")
         result = await SessionReplayer.replay_and_verify(source_store, target_store, s1)
         assert result.matches is True
         assert await target_store.get_session(s2) is None

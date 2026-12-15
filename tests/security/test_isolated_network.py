@@ -17,6 +17,14 @@ from tools.tls_probe.adapter import TlsProbeAdapter
 def test_required_namespace_fails_closed():
     with patch("shutil.which", return_value=None), pytest.raises(PermissionError):
         PrivilegeGovernor.build_isolated_worker_command(["fixture"], use_netns=True)
+    with pytest.raises(PermissionError):
+        PrivilegeGovernor.build_isolated_worker_command(
+            ["fixture"], uds_path="/run/ether/worker.sock", use_netns=True
+        )
+    with pytest.raises(ValueError):
+        PrivilegeGovernor.build_isolated_worker_command(
+            ["fixture"], use_netns=True, allowed_cidrs=["127.0.0.1/24"]
+        )
     executor = Executor(
         settings=SimpleNamespace(execution=ExecutionSettings(privilege_use_netns=True))
     )

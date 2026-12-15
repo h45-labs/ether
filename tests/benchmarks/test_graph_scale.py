@@ -62,6 +62,10 @@ async def test_paired_baseline_and_constrained_profiles_preserve_exact_reads() -
     )
     assert constrained["equivalence"]["optional_vector_index_enabled"] is False
     assert constrained["equivalence"]["semantic_search_degraded_empty"] is True
+    assert constrained["equivalence"]["exact_without_indexes"] is True
+    constrained["equivalence"]["exact_without_indexes"] = False
+    checks = bench.evaluate_thresholds([constrained], enforce=False)["checks"]
+    assert any(c["metric"] == "equivalence_and_isolation" and not c["passed"] for c in checks)
 
 
 @pytest.mark.benchmark

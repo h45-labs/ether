@@ -20,24 +20,241 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Literal, Optional, Tuple
 
 from ether import paths
-from ether.common.secure_memory import sanitize_text_secrets
+from ether.common.secure_memory import DEFAULT_SENSITIVE_KEYS, sanitize_text_secrets
 
 logger = logging.getLogger(__name__)
 
 EvidenceChannel = Literal["stdout", "stderr", "artifact"]
 RedactionState = Literal["clean", "redacted", "unredacted"]
 RetentionClass = Literal["ephemeral", "session", "forensic", "archived"]
+GovernanceArtifactClass = Literal["evidence", "revisions", "findings", "audit_metadata"]
 
 DEFAULT_MAX_CAPTURE_BYTES = 16 * 1024 * 1024  # 16 MiB per action artifact
 DEFAULT_MAX_BUFFER_BYTES = 2 * 1024 * 1024  # 2 MiB in-memory ring buffer
 DEFAULT_MAX_BUFFER_FRAMES = 4096
 
-_RETENTION_DAYS: Dict[str, Optional[int]] = {
-    "ephemeral": 1,
-    "session": 30,
-    "forensic": 365,
-    "archived": None,
+_SENSITIVE_KEY_SUBSTRINGS: Tuple[str, ...] = (
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "api_key",
+    "apikey",
+    "private_key",
+    "ssh_key",
+    "credential",
+    "authorization",
+    "bearer",
+    "cookie",
+)
+
+
+@dataclass(frozen=True)
+class RetentionClassPolicy:
+    """Explicit retention and expiry rules for an evidence retention class (#173)."""
+
+    retention_class: RetentionClass
+    ttl_days: Optional[int]
+    allow_expiry: bool
+    preserve_audit_metadata: bool
+    preserve_provenance: bool
+    description: str
+
+
+RETENTION_POLICIES: Dict[str, RetentionClassPolicy] = {
+    "ephemeral": RetentionClassPolicy(
+        retention_class="ephemeral",
+        ttl_days=1,
+        allow_expiry=True,
+        preserve_audit_metadata=True,
+        preserve_provenance=True,
+        description="Transient evidence eligible for authorized expiry after 1 day.",
+    ),
+    "session": RetentionClassPolicy(
+        retention_class="session",
+        ttl_days=30,
+        allow_expiry=True,
+        preserve_audit_metadata=True,
+        preserve_provenance=True,
+        description="Standard session evidence eligible for authorized expiry after 30 days.",
+    ),
+    "forensic": RetentionClassPolicy(
+        retention_class="forensic",
+        ttl_days=365,
+        allow_expiry=True,
+        preserve_audit_metadata=True,
+        preserve_provenance=True,
+        description="Long-lived forensic evidence eligible for authorized expiry after 365 days.",
+    ),
+    "archived": RetentionClassPolicy(
+        retention_class="archived",
+        ttl_days=None,
+        allow_expiry=False,
+        preserve_audit_metadata=True,
+        preserve_provenance=True,
+        description="Indefinitely archived evidence; never eligible for expiry.",
+    ),
 }
+
+GOVERNANCE_POLICIES: Dict[GovernanceArtifactClass, Dict[str, Any]] = {
+    "evidence": {
+        "auto_delete": False,
+        "requires_closed_session": True,
+        "requires_explicit_auth": True,
+        "preserves_manifest_and_tombstone": True,
+        "description": "Raw captured evidence payloads governed by RetentionClassPolicy.",
+    },
+    "revisions": {
+        "auto_delete": False,
+        "expirable": False,
+        "description": "Reinterpretation revisions are preserved independently of raw evidence expiry.",
+    },
+    "findings": {
+        "auto_delete": False,
+        "expirable": False,
+        "description": "Normalized graph findings remain sealed in session storage.",
+    },
+    "audit_metadata": {
+        "auto_delete": False,
+        "expirable": False,
+        "description": "Audit logs, manifests, and expiry tombstones are retained indefinitely.",
+    },
+}
+
+
+@dataclass(frozen=True)
+class RetentionEvaluation:
+    """Clock-evaluated retention state for a single evidence manifest (#173)."""
+
+    action_id: str
+    session_id: str
+    retention_class: str
+    completed_at: str
+    retain_until: Optional[str]
+    evaluated_at: str
+    policy_known: bool
+    allow_expiry: bool
+    expired: bool
+    seconds_remaining: Optional[float]
+    status: Literal["active", "expired", "archived", "unknown_policy", "invalid_timestamp"]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def get_retention_policy(retention_class: str) -> Optional[RetentionClassPolicy]:
+    """Return the RetentionClassPolicy for a retention class, or None if unknown."""
+    return RETENTION_POLICIES.get(retention_class)
+
+
+def _normalize_utc(dt: Optional[datetime] = None) -> datetime:
+    if dt is None:
+        return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def evaluate_manifest_retention(
+    manifest: EvidenceManifest, *, now: Optional[datetime] = None
+) -> RetentionEvaluation:
+    """Evaluate a manifest's retention window against an explicit or current UTC clock."""
+    current = _normalize_utc(now)
+    policy = get_retention_policy(manifest.retention_class)
+    if policy is None:
+        return RetentionEvaluation(
+            action_id=manifest.action_id,
+            session_id=manifest.session_id,
+            retention_class=manifest.retention_class,
+            completed_at=manifest.completed_at,
+            retain_until=manifest.retain_until,
+            evaluated_at=current.isoformat(),
+            policy_known=False,
+            allow_expiry=False,
+            expired=False,
+            seconds_remaining=None,
+            status="unknown_policy",
+        )
+
+    if not policy.allow_expiry or manifest.retain_until is None:
+        return RetentionEvaluation(
+            action_id=manifest.action_id,
+            session_id=manifest.session_id,
+            retention_class=manifest.retention_class,
+            completed_at=manifest.completed_at,
+            retain_until=manifest.retain_until,
+            evaluated_at=current.isoformat(),
+            policy_known=True,
+            allow_expiry=policy.allow_expiry,
+            expired=False,
+            seconds_remaining=None,
+            status="archived" if not policy.allow_expiry else "invalid_timestamp",
+        )
+
+    try:
+        retain_dt = _parse_iso_utc(manifest.retain_until)
+    except ValueError:
+        return RetentionEvaluation(
+            action_id=manifest.action_id,
+            session_id=manifest.session_id,
+            retention_class=manifest.retention_class,
+            completed_at=manifest.completed_at,
+            retain_until=manifest.retain_until,
+            evaluated_at=current.isoformat(),
+            policy_known=True,
+            allow_expiry=False,
+            expired=False,
+            seconds_remaining=None,
+            status="invalid_timestamp",
+        )
+
+    remaining = (retain_dt - current).total_seconds()
+    is_expired = remaining <= 0.0
+    return RetentionEvaluation(
+        action_id=manifest.action_id,
+        session_id=manifest.session_id,
+        retention_class=manifest.retention_class,
+        completed_at=manifest.completed_at,
+        retain_until=manifest.retain_until,
+        evaluated_at=current.isoformat(),
+        policy_known=True,
+        allow_expiry=policy.allow_expiry,
+        expired=is_expired,
+        seconds_remaining=remaining,
+        status="expired" if is_expired else "active",
+    )
+
+
+def redact_mapping_secrets(value: Any, *, _depth: int = 0) -> Any:
+    """Recursively redact sensitive keys and secret patterns in structured data."""
+    if _depth > 32:
+        return "[REDACTED_DEPTH]"
+    if isinstance(value, dict):
+        redacted: Dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            lowered = key_str.lower()
+            if lowered in DEFAULT_SENSITIVE_KEYS or any(
+                sub in lowered for sub in _SENSITIVE_KEY_SUBSTRINGS
+            ):
+                redacted[key_str] = "[REDACTED]"
+            else:
+                redacted[key_str] = redact_mapping_secrets(v, _depth=_depth + 1)
+        return redacted
+    if isinstance(value, list):
+        return [redact_mapping_secrets(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return [redact_mapping_secrets(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, str):
+        return sanitize_text_secrets(value)
+    return value
 
 
 def _utc_now_iso() -> str:
@@ -283,14 +500,87 @@ class BoundedEvidenceBuffer:
         self._current_bytes = 0
 
 
+def validate_session_id(session_id: str) -> str:
+    """Validate that session_id is a single safe path segment."""
+    if (
+        not session_id
+        or session_id in {".", ".."}
+        or "/" in session_id
+        or "\\" in session_id
+        or Path(session_id).name != session_id
+    ):
+        raise ValueError("Invalid evidence session")
+    return session_id
+
+
+def resolve_session_evidence_dir(session_id: str, data_dir: Optional[str] = None) -> Path:
+    """Resolve the evidence directory path for a session without creating directories.
+
+    Rejects symlinked session or evidence directories.
+    """
+    validate_session_id(session_id)
+    # Read-only discovery must not create state before scope checks.
+    if data_dir is None:
+        default = os.environ.get(paths.ENV_DATA_DIR) or f"~/{paths.DEFAULT_DATA_DIR_NAME}"
+        data_dir = os.path.abspath(os.path.expanduser(default))
+    base = Path(data_dir) / "logs"
+    sessions_dir = base / "sessions"
+    session_dir = sessions_dir / session_id
+    evidence_dir = session_dir / "evidence"
+    for candidate in (base, sessions_dir, session_dir, evidence_dir):
+        if candidate.is_symlink():
+            raise ValueError(f"Unsafe symlinked evidence directory component: {candidate}")
+    return evidence_dir
+
+
 def get_session_evidence_dir(session_id: str, data_dir: Optional[str] = None) -> Path:
     """Return (and create with 0o700) the evidence directory for a session."""
-    if not session_id or session_id in {".", ".."} or Path(session_id).name != session_id:
-        raise ValueError("Invalid evidence session")
-    base = paths.get_default_logs_dir(data_dir)
-    evidence_dir = Path(base) / "sessions" / session_id / "evidence"
+    evidence_dir = resolve_session_evidence_dir(session_id, data_dir=data_dir)
     evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if evidence_dir.is_symlink():
+        raise ValueError("Unsafe symlinked evidence directory")
     return evidence_dir
+
+
+def discover_session_manifests(
+    session_id: str,
+    *,
+    data_dir: Optional[str] = None,
+    evidence_dir: Optional[Path] = None,
+) -> Tuple[List[Path], List[str]]:
+    """Safely discover *.evidence.manifest.json files for a session without creating dirs.
+
+    Returns (manifest_paths, errors). Symlinked directories or manifest files are rejected.
+    """
+    validate_session_id(session_id)
+    errors: List[str] = []
+    if evidence_dir is not None:
+        target_dir = Path(evidence_dir)
+        if target_dir.is_symlink():
+            return [], [f"Unsafe symlinked evidence directory: {target_dir}"]
+    else:
+        try:
+            target_dir = resolve_session_evidence_dir(session_id, data_dir=data_dir)
+        except ValueError as exc:
+            return [], [str(exc)]
+
+    if not target_dir.exists():
+        return [], []
+    if not target_dir.is_dir():
+        return [], [f"Evidence path is not a directory: {target_dir}"]
+
+    manifests: List[Path] = []
+    for entry in sorted(target_dir.iterdir(), key=lambda p: p.name):
+        if not entry.name.endswith(".evidence.manifest.json"):
+            continue
+        if entry.is_symlink():
+            errors.append(f"Refusing symlinked evidence manifest: {entry.name}")
+            continue
+        if not entry.is_file():
+            errors.append(f"Invalid non-file evidence manifest: {entry.name}")
+            continue
+        manifests.append(entry)
+    return manifests, errors
 
 
 class EvidenceCaptureWriter:
@@ -539,7 +829,8 @@ class EvidenceCaptureWriter:
             overall_redaction = "clean"
 
         completed_at = _utc_now_iso()
-        retention_days = _RETENTION_DAYS.get(self.retention_class)
+        policy = get_retention_policy(self.retention_class)
+        retention_days = policy.ttl_days if policy else None
         retain_until = (
             (datetime.now(timezone.utc) + timedelta(days=retention_days)).isoformat()
             if retention_days is not None
@@ -590,12 +881,26 @@ def load_evidence_manifest(manifest_path: Path) -> EvidenceManifest:
 
 
 def verify_evidence(
-    manifest_path: Path, artifact_path: Optional[Path] = None
+    manifest_path: Path,
+    artifact_path: Optional[Path] = None,
+    *,
+    expected_session_id: Optional[str] = None,
 ) -> EvidenceVerificationResult:
     """Verify an evidence manifest and its artifact file against tamper and absence.
 
     A missing manifest or missing artifact NEVER verifies successfully (absent=True, valid=False).
     """
+    if manifest_path.is_symlink() or manifest_path.parent.is_symlink():
+        return EvidenceVerificationResult(
+            valid=False,
+            absent=False,
+            manifest_valid=False,
+            artifact_hash_valid=False,
+            frames_valid=False,
+            frame_count=0,
+            errors=(f"Refusing symlinked evidence manifest: {manifest_path}",),
+        )
+
     if not manifest_path.is_file():
         return EvidenceVerificationResult(
             valid=False,
@@ -627,6 +932,20 @@ def verify_evidence(
     manifest_valid = recorded_manifest_sha == recomputed_manifest_sha
     if not manifest_valid:
         errors.append("Manifest digest mismatch")
+
+    if expected_session_id is not None and manifest.session_id != expected_session_id:
+        errors.append(
+            f"Manifest session_id mismatch: expected '{expected_session_id}', got '{manifest.session_id}'"
+        )
+        return EvidenceVerificationResult(
+            valid=False,
+            absent=False,
+            manifest_valid=False,
+            artifact_hash_valid=False,
+            frames_valid=False,
+            frame_count=0,
+            errors=tuple(errors),
+        )
 
     resolved_artifact = (
         artifact_path
@@ -732,6 +1051,8 @@ def read_channel_bytes(
     max_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
 ) -> bytes:
     """Reconstruct exact captured bytes for a single channel from an evidence artifact."""
+    if artifact_path.is_symlink():
+        raise ValueError(f"Refusing symlinked evidence artifact: {artifact_path}")
     if not artifact_path.is_file():
         raise FileNotFoundError(f"Evidence artifact not found: {artifact_path}")
 
@@ -767,6 +1088,8 @@ def read_channel_text(
 
     Preserves multi-byte UTF-8 sequences split across chunks and returns (text, had_errors).
     """
+    if artifact_path.is_symlink():
+        raise ValueError(f"Refusing symlinked evidence artifact: {artifact_path}")
     if not artifact_path.is_file():
         raise FileNotFoundError(f"Evidence artifact not found: {artifact_path}")
 

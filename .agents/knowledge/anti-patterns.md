@@ -60,3 +60,5 @@
 - Count stored graph nodes when benchmarking scale. Inserting service findings can also create host nodes.
 
 - Keep related projections in a single read transaction so a concurrent commit cannot mix graph versions.
+
+- Match the session, action, manifest digest and payload digest before classifying missing evidence as expired.

@@ -7,7 +7,7 @@ telemetry snapshot latency/payload, and timeline replay latency across
 standardized graph sizes (1k, 10k, 100k; 1M is exploratory only).
 
 Supports paired baseline vs constrained-resource profiles (limited SQLite
-memory PRAGMAs and optional VectorIndex disabled), advisory vs enforced
+memory PRAGMAs and optional FTS5 and vector indexes disabled), advisory vs enforced
 threshold evaluation, and negative-control self-checks.
 
 Usage:
@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+import ether.graph.search as search_mod  # noqa: E402
 import ether.graph.vector_index as vector_index_mod  # noqa: E402
 from ether.core.executor import sanitize_subprocess_env  # noqa: E402
 from ether.graph.store import GraphStore  # noqa: E402
@@ -153,6 +154,7 @@ def collect_provenance(
         "sqlite_vec_installed": vector_index_mod.sqlite_vec is not None,
         "hardware": {
             "platform": platform.platform(),
+            "address_space_limit_bytes": resource.getrlimit(resource.RLIMIT_AS)[0],
             "kernel": platform.release(),
             "machine": platform.machine(),
             "cpu_count": os.cpu_count(),
@@ -205,12 +207,15 @@ def _summarize_samples(values: List[float]) -> Dict[str, float]:
 
 
 @contextlib.contextmanager
-def _constrained_vector_context(enabled: bool) -> Iterator[None]:
-    """Disable optional sqlite-vec indexing when running constrained profile."""
+def _constrained_index_context(enabled: bool) -> Iterator[None]:
+    """Disable optional FTS5 and sqlite-vec indexing when running constrained profile."""
     if not enabled:
         yield
         return
-    with mock.patch.object(vector_index_mod, "sqlite_vec", None):
+    with (
+        mock.patch.object(vector_index_mod, "sqlite_vec", None),
+        mock.patch.object(search_mod, "FTS5_ENABLED", False),
+    ):
         yield
 
 
@@ -242,7 +247,7 @@ async def _measure_once(
 
     store = GraphStore(db_path)
     try:
-        with _constrained_vector_context(constrained):
+        with _constrained_index_context(constrained):
             await store.initialize()
             if constrained:
                 await _apply_constrained_pragmas(store)
@@ -339,6 +344,16 @@ async def _measure_once(
             # Explicit degradation check for optional vector index in constrained mode
             semantic_results = await store.semantic_search(session_id, "https service", limit=5)
 
+            exact_fallback = False
+            if constrained and queried:
+                row_id = queried[0]["id"]
+                search = await store.search_findings(session_id, node_id=row_id, limit=1)
+                exact_fallback = (
+                    search["degraded"]
+                    and set(search["unavailable_indexes"]) == {"fts5", "sqlite_vec"}
+                    and [r["id"] for r in search["results"]] == [row_id]
+                )
+
             # Equivalence & session isolation checks
             isolated_nodes = await store.get_all_nodes(isolated_session_id)
             integrity_status, _ = await store.check_integrity()
@@ -363,6 +378,7 @@ async def _measure_once(
                 "optional_vector_index_enabled": not constrained
                 and vector_index_mod.sqlite_vec is not None,
                 "semantic_search_count": len(semantic_results),
+                "exact_fallback": exact_fallback,
                 "ingest_seconds": ingest_seconds,
                 "ingest_per_sec": len(findings) / max(ingest_seconds, 1e-9),
                 "query_ms": query_seconds * 1000.0,
@@ -438,6 +454,9 @@ async def measure_workload(
             "session_isolated": all(r["isolated_session_nodes"] == 0 for r in runs),
             "integrity_ok": all(r["integrity"] == "ok" for r in runs),
             "replay_non_empty": all(r["replay_events"] >= 1 for r in runs),
+            "exact_without_indexes": all(r["exact_fallback"] for r in runs)
+            if constrained
+            else None,
             "optional_vector_index_enabled": last["optional_vector_index_enabled"],
             "semantic_search_degraded_empty": (
                 all(r["semantic_search_count"] == 0 for r in runs) if constrained else None
@@ -484,6 +503,10 @@ def evaluate_thresholds(entries: List[Dict[str, Any]], *, enforce: bool = False)
             and eq.get("session_isolated")
             and eq.get("integrity_ok")
             and eq.get("replay_non_empty")
+            and (
+                profile != "constrained"
+                or (eq.get("exact_without_indexes") and eq.get("semantic_search_degraded_empty"))
+            )
         )
         checks.append(
             {
@@ -657,7 +680,7 @@ async def main() -> int:
         "--profile",
         choices=("baseline", "constrained", "paired"),
         default="baseline",
-        help="Execution profile: baseline, constrained (low-memory, no vec), or paired",
+        help="Execution profile: baseline, constrained (low-memory, no FTS5 or vec), or paired",
     )
     parser.add_argument(
         "--enforce",
