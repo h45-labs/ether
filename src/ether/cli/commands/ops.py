@@ -22,6 +22,7 @@ from ether.graph.query import (
     query_nodes_paginated,
     query_session_edges,
 )
+from ether.graph.telemetry import GraphTelemetryCompiler
 
 
 async def handle_status(args: Any, context: CliContext) -> int:
@@ -123,9 +124,19 @@ async def handle_kill(args: Any, context: CliContext) -> int:
 
     async with context.open_session(args) as (store, session_id):
         await store.timeline.mark_event_closed(action_id, session_id=session_id)
+        compiler = GraphTelemetryCompiler(store, session_id)
+        diff = await compiler.compute_graph_diff(action_id=action_id)
 
     if context.is_json:
-        print_json({"action_id": action_id, "session_id": session_id, "aborted": True})
+        print_json(
+            {
+                "action_id": action_id,
+                "session_id": session_id,
+                "aborted": True,
+                "diff": diff,
+                "findings_count": diff.get("total_delta_count", 0),
+            }
+        )
     else:
         print(f"[+] Marked action '{action_id}' closed/aborted in session '{session_id}'.")
     return EXIT_SUCCESS

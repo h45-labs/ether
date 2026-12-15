@@ -22,6 +22,7 @@ from uuid import UUID
 from ether.common import sanitize_untrusted_output
 from ether.common.diagnostics import failure, from_exception
 from ether.common.exceptions import ExecutionErrorCategory
+from ether.core.executor import Executor
 from ether.core.pipeline import PipelineEngine, PipelineParser, PipelineStage
 from ether.core.session import (
     ExecutionChunk,
@@ -88,7 +89,17 @@ def _public_result(
         public = failure(
             code, error=result.get("error") or "", exit_code=result.get("exit_code", 1)
         )
-        for key in ("action_id", "session_id", "status", "findings_count", "phase_outcomes"):
+        for key in (
+            "action_id",
+            "session_id",
+            "status",
+            "findings_count",
+            "phase_outcomes",
+            "diff",
+            "status_breakdown",
+            "timeout_type",
+            "cancelled",
+        ):
             if key in result:
                 public[key] = result[key]
         return public
@@ -160,6 +171,7 @@ class SupervisedExecutionService:
         caller: Optional[CallerIdentity] = None,
         requested_grant: Optional[PermissionGrant] = None,
         session_grant: Optional[PermissionGrant] = None,
+        wait_timeout_seconds: Optional[Union[int, float]] = None,
     ) -> Dict[str, Any]:
         """Execute a security tool under process supervision, preflight verification, and telemetry diffing."""
         # 0. Verify caller identity and validate input boundaries before any store writes or dispatch
@@ -328,8 +340,17 @@ class SupervisedExecutionService:
                     err_msg = event.error or f"Process exited with code {exit_code}"
             return exit_code, err_msg
 
+        runner_obj = getattr(self.exec_sess, "runner", None)
+        if wait_timeout_seconds is not None:
+            wait_deadline: Optional[float] = float(wait_timeout_seconds)
+        elif timeout_seconds is not None and isinstance(runner_obj, Executor):
+            grace = float(getattr(runner_obj, "_stop_grace_sec", 2.0))
+            wait_deadline = float(timeout_seconds) + grace + 3.0
+        else:
+            wait_deadline = float(timeout_seconds) if timeout_seconds is not None else None
+
         try:
-            exit_code, err_msg = await asyncio.wait_for(_await_events(), timeout=timeout_seconds)
+            exit_code, err_msg = await asyncio.wait_for(_await_events(), timeout=wait_deadline)
             compiler = GraphTelemetryCompiler(
                 self.store, session_id, execution_session=self.exec_sess
             )
@@ -373,12 +394,19 @@ class SupervisedExecutionService:
 
             if is_err:
                 result["is_error"] = True
+                phases_map = result.get("phase_outcomes") or {}
                 combined = f"{err_msg or ''} {raw_text}".lower()
-                if any(
+                if phases_map.get("process") == "timed_out" or any(
                     x in combined
                     for x in ("timed out", "timeout", "deadline exceeded", "command timed out")
                 ):
                     cat = ExecutionErrorCategory.COMMAND_TIMEOUT.value
+                    result["timeout_type"] = "execution_timeout"
+                    result["phase"] = "execution"
+                elif phases_map.get("process") == "cancelled":
+                    cat = ExecutionErrorCategory.NON_ZERO_EXIT.value
+                    result["cancelled"] = True
+                    result["phase"] = "execution"
                 elif any(
                     x in combined
                     for x in (
@@ -431,14 +459,29 @@ class SupervisedExecutionService:
 
             return result
 
+        except asyncio.CancelledError:
+            await self.exec_sess.kill_job(action_id)
+            raise
+
         except asyncio.TimeoutError:
+            compiler = GraphTelemetryCompiler(
+                self.store, session_id, execution_session=self.exec_sess
+            )
+            partial_diff = await compiler.compute_graph_diff(action_id=str(action_id))
             return {
                 "status": "running",
                 "action_id": str(action_id),
                 "session_id": session_id,
                 "tool_name": tool_name,
                 "is_error": False,
-                "message": f"Execution exceeded {timeout_seconds}s deadline and is continuing in background. Use get_diff(action_id='{action_id}') to inspect findings.",
+                "timeout_type": "wait_timeout",
+                "diff": partial_diff,
+                "findings_count": partial_diff.get("total_delta_count", 0),
+                "status_breakdown": partial_diff.get("status_breakdown", {}),
+                "message": (
+                    f"Execution exceeded {wait_deadline}s deadline and is continuing in background. "
+                    f"Use get_diff(action_id='{action_id}') to inspect findings."
+                ),
                 "tokens_consumed": 0,
             }
 
@@ -458,6 +501,7 @@ class SupervisedExecutionService:
         caller: Optional[CallerIdentity] = None,
         requested_grant: Optional[PermissionGrant] = None,
         session_grant: Optional[PermissionGrant] = None,
+        wait_timeout_seconds: Optional[Union[int, float]] = None,
     ) -> Dict[str, Any]:
         """Parse, preflight-verify, and execute a declarative tool pipeline expression."""
         try:

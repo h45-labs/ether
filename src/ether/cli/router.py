@@ -258,6 +258,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override execution timeout in seconds (default: settings.execution.default_timeout_sec)",
     )
     run_parser.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=None,
+        dest="wait_timeout",
+        help="Wait deadline in seconds before returning partial diff",
+    )
+    run_parser.add_argument(
         *_SESSION_OPTIONS, dest="session_id", help="Session ID to record findings into"
     )
 
