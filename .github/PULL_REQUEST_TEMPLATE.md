@@ -37,6 +37,8 @@ Linked issue and remaining criteria:
 
 ## Pre-Merge Verification Checklist
 
+- [ ] For execution changes, link passing isolated allow and deny tests for each affected interface and the security suite. Record the tested SHA, commands and limitations. Keep sensitive details private. See [Wave 0.5](https://github.com/h45-labs/ether/issues/190).
+
 - [ ] Code formatted and linted cleanly: `ruff check .` and `ruff format --check .`.
 - [ ] Fast pre-flight invariants pass: `pytest -m tier0` (<2s).
 - [ ] Full regression suite executed and 100% passing: `bash scripts/verify.sh` (or `pytest tests/`).

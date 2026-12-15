@@ -28,7 +28,7 @@ Accepted 2026-12-15. This record maps the design review to durable GitHub owners
 | Q11 | Measure outcomes. Record the disposition of open work that does not block an exit. | [#184](https://github.com/h45-labs/ether/issues/184) |
 | Q12 | M1 establishes trustworthy baselines, packaging and evidence regardless of measured savings. | [#24](https://github.com/h45-labs/ether/issues/24) · [#31](https://github.com/h45-labs/ether/issues/31) |
 | Q13 | M1.5 establishes correctness before dependent ergonomics. | [#134](https://github.com/h45-labs/ether/issues/134) · [#164](https://github.com/h45-labs/ether/issues/164) |
-| Q14 | Urgent security defects interrupt any wave regardless of milestone. | [#27](https://github.com/h45-labs/ether/issues/27) · [#180](https://github.com/h45-labs/ether/issues/180) |
+| Q14 | Urgent security defects interrupt any wave. Track impact, work priority and release holds separately. | [Wave 0.5](https://github.com/h45-labs/ether/issues/190) · [#27](https://github.com/h45-labs/ether/issues/27) · [#180](https://github.com/h45-labs/ether/issues/180) |
 | Q15 | Run independent graph and execution work concurrently. | [#25](https://github.com/h45-labs/ether/issues/25) · [#134](https://github.com/h45-labs/ether/issues/134) |
 | Q16 | Separate baselines, targets and calibrated enforcement with negative controls. | [#40](https://github.com/h45-labs/ether/issues/40) · [#123](https://github.com/h45-labs/ether/issues/123) |
 | Q17 | Start M3 tasks against specific capabilities as they become available. | [#26](https://github.com/h45-labs/ether/issues/26) · [#44](https://github.com/h45-labs/ether/issues/44) · [#45](https://github.com/h45-labs/ether/issues/45) |
@@ -124,7 +124,7 @@ Accepted 2026-12-15. This record maps the design review to durable GitHub owners
 | Q82 | Integrate into dev and release through main. Track hotfix reconciliation. | [#133](https://github.com/h45-labs/ether/issues/133) |
 | Q83 | Use independent worktrees for concurrent changes and coordinate atomic changes. | [#133](https://github.com/h45-labs/ether/issues/133) · [#136](https://github.com/h45-labs/ether/issues/136) |
 | Q84 | Record shared ownership, bundle integrity and frozen-module review requirements. | [#145](https://github.com/h45-labs/ether/issues/145) · [#147](https://github.com/h45-labs/ether/issues/147) · [#148](https://github.com/h45-labs/ether/issues/148) |
-| Q85 | Use W0–W6 for scheduling guidance. Follow actual blockers. | [#133](https://github.com/h45-labs/ether/issues/133) |
+| Q85 | Use W0–W6, including W0.5 security stabilization, for scheduling guidance. Follow actual blockers. | [#133](https://github.com/h45-labs/ether/issues/133) |
 | Q86 | Check the current base, related PRs and remaining scope before writing code. | [#136](https://github.com/h45-labs/ether/issues/136) |
 | Q87 | Require integrated proof, regression checks and documentation for closure. | [#184](https://github.com/h45-labs/ether/issues/184) · [#185](https://github.com/h45-labs/ether/issues/185) |
 | Q88 | Keep implementation focused and record independent follow-ups. | [#135](https://github.com/h45-labs/ether/issues/135) |

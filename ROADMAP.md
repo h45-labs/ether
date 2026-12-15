@@ -147,7 +147,9 @@ and bypass details belong in a private security advisory, not public issues.
 
 ## Delivery and verification
 
-W0 reconciles existing work. W1 establishes truth and release integrity. W2–3 cover execution correctness, graph foundations, interfaces and evidence. W4 measures agent outcomes. W5 verifies containment. W6 covers interactive supervision after the lifecycle and containment gates. Native blockers take precedence over waves.
+W0 reconciles existing work. [Wave 0.5](https://github.com/h45-labs/ether/issues/190) prioritizes security stabilization across milestones. Start defensive regression coverage and urgent defect reviews in parallel. Enforce the prerequisites of each affected capability before expanding execution. Independent documentation, graph and measurement work can continue. M4 retains ownership of containment evidence.
+
+W1 establishes truth and release integrity. W2–3 cover execution correctness, graph foundations, interfaces and evidence. W4 measures agent outcomes. W5 verifies containment. W6 covers interactive supervision after the lifecycle and containment gates. Native blockers take precedence over waves.
 
 Review [M1](https://github.com/h45-labs/ether/issues/184), [M1.5](https://github.com/h45-labs/ether/issues/185), [M2](https://github.com/h45-labs/ether/issues/186), [M3](https://github.com/h45-labs/ether/issues/187), [M4](https://github.com/h45-labs/ether/issues/188) and [M5](https://github.com/h45-labs/ether/issues/189) against integrated evidence. Record a verdict per outcome and disposition for outstanding work. A target becomes an enforced gate only after its methodology, variance and negative controls are established.
 
