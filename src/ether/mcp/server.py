@@ -21,7 +21,7 @@ from ether.common import sanitize_untrusted_output
 from ether.common.diagnostics import failure, from_exception
 from ether.common.forensic_log import ForensicLogManager
 from ether.drift.engine import audit_drift as run_audit_drift
-from ether.gateway.gate import ActionGateway, GatePolicy
+from ether.gateway.gate import ActionGateway, ActionValidationError, GatePolicy
 from ether.gateway.preflight import get_tool_target_guidance
 from ether.graph.analytics import GraphAnalyticsEngine
 from ether.graph.query import (
@@ -70,6 +70,8 @@ class EtherMCPServer(MCPServer):
             cause = exc.__cause__ or exc
             if isinstance(exc, ToolError) and cause is exc:
                 payload = failure("INVALID_ARGUMENT")
+            elif isinstance(cause, ActionValidationError):
+                payload = failure("SCOPE_BLOCKED")
             else:
                 payload = from_exception(cause if isinstance(cause, Exception) else exc)
             logger.warning("MCP failure %s (%s)", payload["correlation_id"], type(cause).__name__)

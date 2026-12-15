@@ -278,6 +278,32 @@ async def test_supervised_execution_service_execute_pipeline(tmp_path):
     invalid_res = await safe_service.execute_pipeline("unknown_tool", session_id=sess_id)
     assert invalid_res["is_error"] is True
     assert invalid_res["error"] == "InvalidPipeline"
+    assert invalid_res["code"] == "INVALID_ARGUMENT"
+    assert invalid_res["phase"] == "input"
+    assert invalid_res["next_step"]
+    assert invalid_res["remediation"]
+    assert invalid_res["correlation_id"]
+
+    empty_res = await safe_service.execute_pipeline("   ", session_id=sess_id)
+    assert empty_res["is_error"] is True
+    assert empty_res["error"] == "EmptyPipeline"
+    assert empty_res["code"] == "INVALID_ARGUMENT"
+    assert empty_res["phase"] == "input"
+    assert empty_res["correlation_id"] != invalid_res["correlation_id"]
+
+    unauth_service = SupervisedExecutionService(
+        default_caller=CallerIdentity.unverified("spoofed"),
+        gateway=ActionGateway(registry=reg, store=store, policy=GatePolicy.SAFE),
+        store=store,
+    )
+    auth_res = await unauth_service.execute_pipeline("mock_recon", session_id=sess_id)
+    assert auth_res["is_error"] is True
+    assert auth_res["code"] == "SCOPE_BLOCKED"
+    assert auth_res["error_category"] == "SCOPE_BLOCKED"
+    assert auth_res["phase"] == "authorization"
+    assert auth_res["next_step"]
+    assert auth_res["correlation_id"]
+    assert "spoofed" not in auth_res["message"]
 
     blocked_res = await safe_service.execute_pipeline(
         "mock_recon(target=169.254.169.254)", session_id=sess_id
@@ -355,6 +381,48 @@ async def test_safe_pipeline_allows_in_scope_chain_and_rejects_undeclared_params
     result = await service.execute_pipeline("mock_recon(target=10.0.0.10) | mock_port(extra=x)")
     assert result["error"] == "InvalidPipeline"
     assert result["code"] == "INVALID_ARGUMENT"
+    assert result["phase"] == "input"
+    assert result["next_step"]
+    assert result["correlation_id"]
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_pipeline_runtime_exceptions_map_to_redacted_contract(
+    monkeypatch, mock_registry, pipeline_store
+):
+    import sqlite3
+    from uuid import UUID
+
+    from ether.gateway.gate import ActionGateway, ActionValidationError
+    from ether.services.execution import SupervisedExecutionService
+
+    gateway = ActionGateway(mock_registry, store=pipeline_store, allowed_cidrs=["10.0.0.0/8"])
+    service = SupervisedExecutionService(
+        gateway, pipeline_store, default_caller=CallerIdentity.local_sdk()
+    )
+
+    for exc, expected_code, expected_phase in (
+        (sqlite3.OperationalError("secret /tmp/private.db"), "PERSISTENCE_FAILED", "persistence"),
+        (TimeoutError("secret timeout 10.9.9.9"), "COMMAND_TIMEOUT", "execution"),
+        (ActionValidationError("secret grant failure"), "SCOPE_BLOCKED", "authorization"),
+    ):
+
+        async def _fail_exec(*args, _exc=exc, **kwargs):
+            raise _exc
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(PipelineEngine, "execute_pipeline", _fail_exec)
+        res = await service.execute_pipeline("mock_recon(target=10.0.0.10)")
+        assert res["is_error"] is True
+        assert res["code"] == expected_code
+        assert res["error_category"] == expected_code
+        assert res["phase"] == expected_phase
+        assert res["next_step"]
+        assert res["remediation"]
+        assert UUID(res["correlation_id"])
+        assert "secret" not in res["message"]
+        assert "secret" not in res["stderr_snippet"]
 
 
 @pytest.mark.asyncio

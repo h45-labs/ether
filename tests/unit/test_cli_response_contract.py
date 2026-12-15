@@ -238,3 +238,63 @@ def test_cli_response_timeout_and_partial_output_contracts(tmp_path, capsys):
         assert payload["phase"] == "interpretation"
         assert payload["phase_outcomes"]["interpretation"] == "partial"
         assert payload["findings_count"] == 1
+
+
+@pytest.mark.fast
+def test_cli_pipeline_error_contracts(tmp_path, capsys):
+    from uuid import UUID
+
+    opts = ["--data-dir", str(tmp_path), "--db", ":memory:"]
+
+    # 1. Missing pipeline expression emits single JSON object with input phase
+    assert main([*opts, "-j", "-q", "pipeline"]) == EXIT_USAGE_ERROR
+    missing = capsys.readouterr()
+    payload = json.loads(missing.out)
+    assert payload["is_error"] is True
+    assert payload["status"] == "error"
+    assert payload["code"] == "INVALID_ARGUMENT"
+    assert payload["phase"] == "input"
+    assert UUID(payload["correlation_id"])
+    assert payload["next_step"]
+
+    # 2. InvalidPipeline expression emits single JSON object with input phase
+    assert main([*opts, "-j", "-q", "pipeline", "unknown_pipeline_tool"]) == EXIT_USAGE_ERROR
+    invalid = capsys.readouterr()
+    inv_payload = json.loads(invalid.out)
+    assert inv_payload["is_error"] is True
+    assert inv_payload["status"] == "error"
+    assert inv_payload["code"] == "INVALID_ARGUMENT"
+    assert inv_payload["error"] == "InvalidPipeline"
+    assert inv_payload["phase"] == "input"
+    assert UUID(inv_payload["correlation_id"]) != UUID(payload["correlation_id"])
+    assert inv_payload["next_step"]
+
+    # 3. AuthorizationRejected from pipeline service emits redacted SCOPE_BLOCKED JSON
+    auth_err = {
+        "is_error": True,
+        "code": "SCOPE_BLOCKED",
+        "error_category": "SCOPE_BLOCKED",
+        "error": "SCOPE_BLOCKED",
+        "phase": "authorization",
+        "correlation_id": "11111111-1111-4111-8111-111111111111",
+        "message": "Request rejected by policy.",
+        "next_step": "Check caller grants and session scope.",
+        "remediation": "Check caller grants and session scope.",
+        "exit_code": 1,
+    }
+    with patch(
+        "ether.cli.commands.pipeline.SupervisedExecutionService.execute_pipeline",
+        new=AsyncMock(return_value=auth_err),
+    ):
+        assert main([*opts, "-j", "-q", "pipeline", "nmap(target=169.254.169.254)"]) == (
+            EXIT_RUNTIME_ERROR
+        )
+        auth_out = capsys.readouterr()
+        auth_payload = json.loads(auth_out.out)
+        assert auth_payload["is_error"] is True
+        assert auth_payload["status"] == "error"
+        assert auth_payload["code"] == "SCOPE_BLOCKED"
+        assert auth_payload["phase"] == "authorization"
+        assert auth_payload["correlation_id"] == "11111111-1111-4111-8111-111111111111"
+        assert auth_payload["next_step"]
+        assert auth_out.err == ""

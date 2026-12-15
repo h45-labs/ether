@@ -75,6 +75,13 @@ def _public_result(
             return from_exception(exc)
         if not result.get("is_error"):
             return result
+        if (
+            result.get("code")
+            and result.get("phase")
+            and result.get("correlation_id")
+            and result.get("next_step")
+        ):
+            return result
         code = result.get("error_category", "")
         if result.get("error") == "AuthorizationRejected":
             code = "SCOPE_BLOCKED"
@@ -158,40 +165,34 @@ class SupervisedExecutionService:
         # 0. Verify caller identity and validate input boundaries before any store writes or dispatch
         try:
             effective_caller = self._resolve_caller(caller)
+        except ActionValidationError:
+            return failure(
+                ExecutionErrorCategory.SCOPE_BLOCKED.value,
+                error="AuthorizationRejected",
+            )
+        try:
             validate_argument_vector([tool_name, target])
-        except ActionValidationError as exc:
-            return {
-                "is_error": True,
-                "error_category": ExecutionErrorCategory.SCOPE_BLOCKED.value,
-                "exit_code": 1,
-                "stderr_snippet": str(exc),
-                "error": "AuthorizationRejected",
-                "message": str(exc),
-                "remediation": "Provide a verified caller identity and valid non-ambiguous inputs.",
-            }
+        except ActionValidationError:
+            return failure("INVALID_ARGUMENT", exit_code=2)
 
         # 2. Verify tool registration
         registry = self.gateway.registry
         tool_entry = registry.get_tool(tool_name)
         if not tool_entry:
-            return {
-                "is_error": True,
-                "error_category": ExecutionErrorCategory.BINARY_MISSING.value,
-                "exit_code": 127,
-                "stderr_snippet": f"Tool '{tool_name}' is not registered in Ether arsenal.",
-                "error": "ToolNotFound",
-                "message": f"Tool '{tool_name}' is not registered in Ether arsenal.",
-                "remediation": "Check registered tools via 'ether tool search' or 'ether tool list'.",
-            }
+            return failure(
+                ExecutionErrorCategory.BINARY_MISSING.value,
+                error="ToolNotFound",
+                exit_code=127,
+            )
 
         # 3. Resolve profile + normalize flags (preserving exact boundaries)
         if arguments is not None and not isinstance(arguments, dict):
-            return failure("INVALID_ARGUMENT")
+            return failure("INVALID_ARGUMENT", exit_code=2)
         args_dict = dict(arguments or {})
         if args_dict.keys() - {"flags", "profile"} or (
             profile and args_dict.get("profile") not in (None, profile)
         ):
-            return failure("INVALID_ARGUMENT")
+            return failure("INVALID_ARGUMENT", exit_code=2)
         resolved_profile = profile or args_dict.get("profile")
         profile_flags: Tuple[str, ...] = ()
         if resolved_profile:
@@ -205,29 +206,12 @@ class SupervisedExecutionService:
             elif tier == "coroutine" or not profiles:
                 profile_flags = ()
             else:
-                avail = ", ".join(sorted(profiles.keys()))
-                return {
-                    "is_error": True,
-                    "error_category": "invalid_argument",
-                    "exit_code": 2,
-                    "stderr_snippet": f"Unknown profile '{resolved_profile}' for '{tool_name}'. Available: {avail}",
-                    "error": "UnknownProfile",
-                    "message": f"Unknown profile '{resolved_profile}' for '{tool_name}'. Available: {avail}",
-                    "remediation": f"Use one of: {avail}",
-                }
+                return failure("INVALID_ARGUMENT", error="UnknownProfile", exit_code=2)
 
         try:
             explicit_flags = self._normalize_flags(args_dict.get("flags"))
-        except ActionValidationError as exc:
-            return {
-                "is_error": True,
-                "error_category": "invalid_argument",
-                "exit_code": 2,
-                "stderr_snippet": str(exc),
-                "error": "InvalidArguments",
-                "message": str(exc),
-                "remediation": "Provide well-formed argument strings or an explicit string list.",
-            }
+        except ActionValidationError:
+            return failure("INVALID_ARGUMENT", error="InvalidArguments", exit_code=2)
 
         flags_tuple: Tuple[str, ...] = profile_flags + explicit_flags
         flags_str = shlex.join(flags_tuple) if flags_tuple else ""
@@ -273,16 +257,11 @@ class SupervisedExecutionService:
                 session_grant=session_grant,
                 target_finding=target_finding,
             )
-        except ActionValidationError as exc:
-            return {
-                "is_error": True,
-                "error_category": ExecutionErrorCategory.SCOPE_BLOCKED.value,
-                "exit_code": 1,
-                "stderr_snippet": str(exc),
-                "error": "AuthorizationRejected",
-                "message": str(exc),
-                "remediation": "Verify caller authorization, policy ceilings, and target scope.",
-            }
+        except (ActionValidationError, PermissionError):
+            return failure(
+                ExecutionErrorCategory.SCOPE_BLOCKED.value,
+                error="AuthorizationRejected",
+            )
         target_node_id = await self.store.upsert_finding(session_id, target_finding)
 
         action = ActionRequest(
@@ -309,22 +288,14 @@ class SupervisedExecutionService:
         try:
             action_id = await self.exec_sess.dispatch(action)
         except (ActionValidationError, PermissionError):
-            return failure("SCOPE_BLOCKED")
-        except Exception as e:
-            cat = (
-                ExecutionErrorCategory.BINARY_MISSING.value
-                if isinstance(e, FileNotFoundError)
-                else ExecutionErrorCategory.NON_ZERO_EXIT.value
+            return failure(
+                ExecutionErrorCategory.SCOPE_BLOCKED.value,
+                error="AuthorizationRejected",
             )
-            return {
-                "is_error": True,
-                "error_category": cat,
-                "exit_code": 127 if isinstance(e, FileNotFoundError) else 1,
-                "stderr_snippet": str(e),
-                "error": type(e).__name__,
-                "message": str(e),
-                "remediation": "Verify tool arguments and input schema requirements.",
-            }
+        except FileNotFoundError:
+            return failure(ExecutionErrorCategory.BINARY_MISSING.value, exit_code=127)
+        except Exception as exc:
+            return from_exception(exc)
 
         # 6. Stream and await execution events (zero-copy: ExecutionSession owns the bounded ring buffer)
         async def _await_events() -> tuple[int, Optional[str]]:
@@ -472,32 +443,12 @@ class SupervisedExecutionService:
             }
 
     def _format_preflight_rejection(self, report: Any, message: str) -> Dict[str, Any]:
-        """Format a failed PreflightReport into a structured error dictionary."""
-        error_list = [
-            {
-                "title": e.title,
-                "description": e.description,
-                "remediation": e.remediation_hint,
-                "category": e.category,
-            }
-            for e in report.errors
-        ]
-        return {
-            "is_error": True,
-            "error_category": ExecutionErrorCategory.SCOPE_BLOCKED.value,
-            "exit_code": 1,
-            "stderr_snippet": "; ".join(e["description"] for e in error_list),
-            "error": "PreflightGateRejected",
-            "message": message,
-            "errors": error_list,
-            "warnings": [
-                {"category": w.category, "title": w.title, "description": w.description}
-                for w in report.warnings
-            ],
-            "remediation": error_list[0]["remediation"]
-            if error_list
-            else "Adjust target scope or policy.",
-        }
+        """Format a failed PreflightReport into a machine-actionable public failure."""
+        return failure(
+            ExecutionErrorCategory.SCOPE_BLOCKED.value,
+            error="PreflightGateRejected",
+            exit_code=1,
+        )
 
     @_public_result
     async def execute_pipeline(
@@ -511,20 +462,19 @@ class SupervisedExecutionService:
         """Parse, preflight-verify, and execute a declarative tool pipeline expression."""
         try:
             effective_caller = self._resolve_caller(caller)
-        except ActionValidationError as exc:
-            return {"is_error": True, "error": "AuthorizationRejected", "message": str(exc)}
+        except ActionValidationError:
+            return failure(
+                ExecutionErrorCategory.SCOPE_BLOCKED.value,
+                error="AuthorizationRejected",
+            )
 
         try:
             stages = PipelineParser.parse(expression, self.gateway.registry)
-        except ValueError as e:
-            return {"is_error": True, "error": "InvalidPipeline", "message": str(e)}
+        except ValueError:
+            return failure("INVALID_ARGUMENT", error="InvalidPipeline", exit_code=2)
 
         if not stages:
-            return {
-                "is_error": True,
-                "error": "EmptyPipeline",
-                "message": "No pipeline stages found.",
-            }
+            return failure("INVALID_ARGUMENT", error="EmptyPipeline", exit_code=2)
 
         if not session_id:
             _, sess_id = await self.store.get_or_create_default_session()
@@ -588,12 +538,12 @@ class SupervisedExecutionService:
                 )
         except _PipelinePreflightRejected as error:
             return self._format_preflight_rejection(error.report, str(error))
-        except Exception as e:
-            return {
-                "is_error": True,
-                "error": type(e).__name__,
-                "message": f"Pipeline execution failed: {e}",
-            }
+        except ActionValidationError:
+            return failure(ExecutionErrorCategory.SCOPE_BLOCKED.value)
+        except FileNotFoundError:
+            return failure(ExecutionErrorCategory.BINARY_MISSING.value, exit_code=127)
+        except Exception as exc:
+            return from_exception(exc)
 
         return {
             "is_error": False,

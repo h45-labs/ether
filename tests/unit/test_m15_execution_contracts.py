@@ -479,3 +479,108 @@ async def test_grant_intersection_and_unauthorized_dispatch():
         with pytest.raises(ActionValidationError):
             await gateway.authorize_request(request)
         assert not gateway.get_audit_records()[-1].allowed
+
+
+@pytest.mark.fast
+@pytest.mark.asyncio
+async def test_sdk_and_service_error_contracts_pre_and_post_dispatch(monkeypatch, tmp_path):
+    """Verify SDK and SupervisedExecutionService return full redacted error contracts."""
+    import sqlite3
+    from uuid import UUID
+
+    from ether.core.session import ExecutionCompleted, ExecutionOutcomeReport
+    from ether.schemas.power import JobStatusEnum
+    from ether.sdk import Ether
+
+    async with Ether.open(
+        db_path=":memory:",
+        data_dir=str(tmp_path / "sdk_errors"),
+        policy=GatePolicy.SAFE,
+    ) as sdk:
+        # 1. Pre-dispatch AuthorizationRejected (unverified caller)
+        forged = CallerIdentity.unverified("secret-actor", interface=InterfaceType.SDK)
+        auth_err = await sdk.run("nmap", "192.0.2.1", caller=forged)
+        assert auth_err["is_error"] is True
+        assert auth_err["code"] == "SCOPE_BLOCKED"
+        assert auth_err["error_category"] == "SCOPE_BLOCKED"
+        assert auth_err["phase"] == "authorization"
+        assert auth_err["next_step"]
+        assert auth_err["remediation"]
+        assert UUID(auth_err["correlation_id"])
+        assert "secret-actor" not in auth_err["message"]
+
+        # 2. Pre-dispatch input error (control chars in target)
+        bad_input = await sdk.run("nmap", "192.0.2.1\x00bad")
+        assert bad_input["is_error"] is True
+        assert bad_input["code"] == "INVALID_ARGUMENT"
+        assert bad_input["phase"] == "input"
+        assert UUID(bad_input["correlation_id"]) != UUID(auth_err["correlation_id"])
+        assert bad_input["next_step"]
+
+        # 3. Pre-dispatch UnknownProfile / InvalidArguments
+        bad_args = await sdk.run("nmap", "192.0.2.1", flags=["-sV\n--evil"])
+        assert bad_args["is_error"] is True
+        assert bad_args["code"] == "INVALID_ARGUMENT"
+        assert bad_args["phase"] == "input"
+        assert "--evil" not in bad_args["message"]
+
+        # 4. Dispatch-boundary exception (sqlite3.Error) maps to PERSISTENCE_FAILED without leak
+        async def _fail_dispatch(action):
+            raise sqlite3.OperationalError("secret db failure /tmp/leaked.db")
+
+        monkeypatch.setattr(sdk.exec_session, "dispatch", _fail_dispatch)
+        disp_err = await sdk.run("nmap", "192.0.2.1")
+        assert disp_err["is_error"] is True
+        assert disp_err["code"] == "PERSISTENCE_FAILED"
+        assert disp_err["phase"] == "persistence"
+        assert UUID(disp_err["correlation_id"])
+        assert "leaked.db" not in disp_err["message"]
+        assert "leaked.db" not in disp_err["stderr_snippet"]
+
+        # 5. Post-dispatch persistence failure preserves action_id, phase_outcomes, and redacts details
+        async def _ok_dispatch(action):
+            return action.action_id
+
+        async def _ok_subscribe(action_id):
+            yield ExecutionCompleted(action_id=action_id, exit_code=0, findings_count=2)
+
+        monkeypatch.setattr(sdk.exec_session, "dispatch", _ok_dispatch)
+        monkeypatch.setattr(sdk.exec_session, "subscribe", _ok_subscribe)
+        monkeypatch.setattr(
+            sdk.exec_session,
+            "get_outcome_report",
+            lambda action_id: ExecutionOutcomeReport(
+                action_id=action_id,
+                terminal_status=JobStatusEnum.DONE,
+                process_outcome="completed",
+                capture_outcome="completed",
+                interpretation_outcome="completed",
+                persistence_outcome="failed",
+                findings_persisted=0,
+            ),
+        )
+        post_err = await sdk.run("nmap", "192.0.2.1")
+        assert post_err["is_error"] is True
+        assert post_err["code"] == "PERSISTENCE_FAILED"
+        assert post_err["error_category"] == "PERSISTENCE_FAILED"
+        assert post_err["phase"] == "persistence"
+        assert post_err["next_step"]
+        assert UUID(post_err["correlation_id"])
+        assert post_err["action_id"]
+        assert post_err["findings_count"] == 0
+        assert post_err["phase_outcomes"]["persistence"] == "failed"
+
+        # 6. SDK pipeline InvalidPipeline & AuthorizationRejected
+        pipe_bad = await sdk.pipeline("nonexistent_pipeline_stage")
+        assert pipe_bad["is_error"] is True
+        assert pipe_bad["code"] == "INVALID_ARGUMENT"
+        assert pipe_bad["error"] == "InvalidPipeline"
+        assert pipe_bad["phase"] == "input"
+        assert UUID(pipe_bad["correlation_id"])
+        assert pipe_bad["next_step"]
+
+        pipe_auth = await sdk.pipeline("nmap(target=192.0.2.1)", caller=forged)
+        assert pipe_auth["is_error"] is True
+        assert pipe_auth["code"] == "SCOPE_BLOCKED"
+        assert pipe_auth["phase"] == "authorization"
+        assert UUID(pipe_auth["correlation_id"])
