@@ -2,7 +2,9 @@
 
 > **Environment:** Linux 7.2.15-1-omarchy (x86_64) | **Python:** 3.12.12 | **Storage:** SQLite 3.45+ WAL mode with `sqlite-vec`
 
-This document records authoritative, reproducible performance benchmarks validating Ether's mechanical speed, concurrency, memory guarantees, and security invariants. All detailed raw JSON execution traces are archived in `reports/`.
+These tables record historical runs. The environment, sample sizes and comparison baselines matter when interpreting them. See the [claims ledger](../claims.md) for the limits of the evidence.
+
+Run `.venv/bin/python tests/benchmarks/runner.py --check` to evaluate local thresholds without modifying this record. Add `--output-dir` with a temporary directory to save a separate report. Running the generator without either option replaces the report in this directory.
 
 ---
 
@@ -162,7 +164,9 @@ Measures isolated subprocess cold-start latency across core modules and standalo
 
 ---
 
-## 7. Live Multi-Target & Cyber-Range Capabilities (AWS & VPN)
+## 7. Historical field observations (AWS and VPN)
+
+These observations apply only to the archived environment. They do not establish current support or typical performance.
 
 Verified across live AWS EC2 dual-posture targets (`GatePolicy.SAFE` and `GatePolicy.UNRESTRICTED`) and a live TryHackMe target (`10.48.157.67` over `tun0` in `GatePolicy.UNRESTRICTED`):
 - **Live AWS Dual-Posture (`SAFE` & `UNRESTRICTED`):**
@@ -173,7 +177,7 @@ Verified across live AWS EC2 dual-posture targets (`GatePolicy.SAFE` and `GatePo
   - `http_probe` fingerprinted HTTP services (`nginx/1.28.2` CyberChef on `:7777`, `nginx/1.29.5` Reverse Shell Generator on `:7778` with SHA-256 favicon hash), wrapped HTML body previews in `<untrusted_scan_output>` tags, and enforced `verify_tls=True` against self-signed TLS on `:8443`.
   - `ffuf` executed 136 directory probes in `<1s` using bundled fallback wordlists; `GraphStore` deduplicated all findings into 12 PIK nodes, 9 edges, and 36 event-log rows.
 - **Observed Operational Constraints (tracked in `ROADMAP.md`):**
-  - Bundled `tools/*/manifest.toml` files lack `.toml.sha256`/`.py.sig` artifacts, requiring `ETHER_PLUGIN_TRUST_MODE=dev` for `ether doctor` / `ether run`.
+  - The historical bundle verification issue was resolved. First-party adapters now use `tools/bundle_lock.json` in strict mode.
   - `nmap -sV --top-ports 1000` over VPN exceeded the default `120.0s` timeout and returned `status="running", findings_count=0` until split into fast port discovery + targeted `-sV -p ...`.
   - `tls_probe` connected to port `443` regardless of `--flags "-p 8443"`.
   - `http_probe` rejected self-signed TLS on `:8443` even when `--policy unrestricted` and `--flags "-k"` were passed.

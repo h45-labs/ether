@@ -54,3 +54,5 @@
 - Decode each output stream incrementally and flush at EOF. A multibyte character can span reads. Verify split characters and failed sinks in `tests/unit/test_engine_executor.py`.
 
 - Test request validation and kernel enforcement independently. Require both an allowed and a denied destination in the private namespace.
+
+- Reject unrecognized plugin trust modes before loading adapters. Verify signed fixtures with both hex and Base64 keys.

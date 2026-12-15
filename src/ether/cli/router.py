@@ -427,7 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_parser.add_argument(
         "--transport",
         choices=["stdio", "sse"],
-        default="stdio",
+        default=None,
         help="MCP protocol transport (default: stdio)",
     )
     mcp_parser.add_argument(
@@ -439,12 +439,12 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_parser.add_argument(
         "--port",
         type=int,
-        default=8000,
+        default=None,
         help="Port for SSE transport (default: 8000)",
     )
     mcp_parser.add_argument(
         "--host",
-        default="127.0.0.1",
+        default=None,
         help="Host for SSE transport (default: 127.0.0.1)",
     )
     mcp_parser.add_argument(

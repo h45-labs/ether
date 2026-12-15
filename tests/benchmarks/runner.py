@@ -6,7 +6,7 @@ query latency, and memory footprints against the authoritative engineering stand
 
 Modes:
 - Default: Executes full benchmark matrix and writes docs/benchmarks/README.md and results.json.
-- --check: Evaluates performance limits against mechanical regression thresholds (for CI and release-check.sh).
+- --check: Evaluate limits without writing reports unless --output-dir is explicit.
 """
 
 import argparse
@@ -353,8 +353,8 @@ async def async_main():
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=project_root / "docs" / "benchmarks",
-        help="Target directory for benchmark documentation and json results",
+        default=None,
+        help="Write reports to this directory, including in check mode",
     )
     args = parser.parse_args()
 
@@ -400,17 +400,17 @@ async def async_main():
     for f in failed:
         print(f"  [-] FAIL: {f}")
 
-    # Write documentation & results to docs/benchmarks
-    bench_dir = args.output_dir
-    bench_dir.mkdir(parents=True, exist_ok=True)
-    md_content = render_markdown(data, meta)
-    (bench_dir / "README.md").write_text(md_content, encoding="utf-8")
-    (bench_dir / "results.json").write_text(
-        json.dumps({"meta": meta, "data": data, "passed": passed, "failed": failed}, indent=2),
-        encoding="utf-8",
-    )
-    print(f"\n[+] Benchmark report saved to {bench_dir / 'README.md'}")
-    print(f"[+] Benchmark metrics saved to {bench_dir / 'results.json'}")
+    if not args.check or args.output_dir is not None:
+        bench_dir = args.output_dir or project_root / "docs" / "benchmarks"
+        bench_dir.mkdir(parents=True, exist_ok=True)
+        md_content = render_markdown(data, meta)
+        (bench_dir / "README.md").write_text(md_content, encoding="utf-8")
+        (bench_dir / "results.json").write_text(
+            json.dumps({"meta": meta, "data": data, "passed": passed, "failed": failed}, indent=2),
+            encoding="utf-8",
+        )
+        print(f"\n[+] Benchmark report saved to {bench_dir / 'README.md'}")
+        print(f"[+] Benchmark metrics saved to {bench_dir / 'results.json'}")
 
     if args.check:
         if failed:

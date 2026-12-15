@@ -33,7 +33,7 @@
       "manifest_sha256": "cd291ce7efc9c9a8d2ce99d3973cc936e4acc2b78eb1e85c17e571f984d2ed61"
     },
     "ffuf": {
-      "adapter_sha256": "9dd1c80767401ff1c15ef8687b2f7641c00e6181516c3606c222eaa2d10d6bd8",
+      "adapter_sha256": "062aabc354d4355423a02b6934a1b2e1eed2589f5fb97c784ea905d7254f3285",
       "manifest_sha256": "026294046e888972eeeebfbe5d91848ea4dce98673d3f71baac3586cac183b40"
     },
     "ghauri": {
@@ -41,7 +41,7 @@
       "manifest_sha256": "c050121c566f4123f3c2df2b19f5b13d62bd8c87881a4e026b58b596765b172f"
     },
     "gobuster": {
-      "adapter_sha256": "94629b02a912ceffd66ebd39be74ec7a40b73e3125f9be5b237a62f6cca3fc03",
+      "adapter_sha256": "6a40f7a39c7bfa337827cab0228a57b7b7812115642f510c46cc26fadac63725",
       "manifest_sha256": "9ec4dd5ca7974c254af3ed910187b622d3507049df62e3dedc31ce96e9391951"
     },
     "http_probe": {
@@ -133,7 +133,7 @@
       "manifest_sha256": "ba7bebcfaeddeec6cc49a67579a545c014947a644cc14f1c6b8a9fd40804efb4"
     },
     "whois": {
-      "adapter_sha256": "8d628c40af365baed7e25dfcd3e6912ad97efe3eb1693a818464683254e1cc7f",
+      "adapter_sha256": "2c2c2261ae465fd84f1f6aacbd2bd4d569c92e51b1766916a3267e0821b8485c",
       "manifest_sha256": "a6eb128b6d5c585f535f6b81f5498291f23da4c1b99f88ffa7cd30f05ce86a93"
     },
     "wpscan": {

@@ -73,11 +73,8 @@ Execute a security tool scan under Ether's reactive supervisor. Child stdout is 
 # Run a port scan against a target host in the default session
 ether run nmap 192.168.1.50
 
-# Run with custom parameters and explicit session binding
-ether run nmap 10.0.0.1 --session-id <SESSION_ID> --params '{"flags": "-sV -p 80,443"}'
-
-# Execute under UNRESTRICTED policy (red-team workstation mode)
-ether run nmap 10.10.10.20 --policy unrestricted --params '{"flags": "-p-"}'
+# Inspect argument syntax without starting an action
+ether run --help
 
 # Broad -sV scans automatically run adaptive Stage 1 port discovery -> Stage 2 -sV on open ports
 ether run nmap 10.48.157.67 --policy unrestricted --flags "-sV -T4 --top-ports 1000 -Pn --min-rate 500" -j
@@ -372,10 +369,7 @@ ether run subfinder example.com --session-id "$SESS"
 # 3. Probe discovered HTTP endpoints & fetch favicons (coroutine)
 ether run http_probe https://example.com --session-id "$SESS"
 
-# 4. Run targeted port scan against discovered host IP
-ether run nmap 93.184.216.34 --session-id "$SESS" --params '{"flags": "-sV -p 80,443"}'
-
-# 5. Review all discovered findings
+# 4. Review all discovered findings
 ether graph list-nodes "$SESS"
 ```
 
