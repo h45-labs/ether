@@ -155,6 +155,40 @@ class ExecutorRunOutcome:
     capture_complete: bool = True
 
 
+_MACRO_TOKENS = ("{target}", "{domain}", "{url}", "{ip}", "{port}", "{wordlist")
+
+
+def _expand_authorized_macros(
+    adapter: ToolAdapter,
+    target: BaseFinding,
+    authorized_args: Tuple[str, ...],
+    data_dir: Optional[str] = None,
+) -> Tuple[str, ...]:
+    """Deterministically expand authorized macro tokens against the verified target."""
+    if not any(any(m in tok for m in _MACRO_TOKENS) for tok in authorized_args):
+        return authorized_args
+    tokens = list(authorized_args)
+    if any("{port}" in tok for tok in tokens):
+        port_val = adapter.extract_port(target)
+        port_str = str(port_val) if port_val else ""
+        resolved: list[str] = []
+        skip_next = False
+        for idx, tok in enumerate(tokens):
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "-p" and idx + 1 < len(tokens) and tokens[idx + 1] == "{port}":
+                if port_str:
+                    resolved.extend(["-p", port_str])
+                skip_next = True
+                continue
+            updated = tok.replace("{port}", port_str)
+            if updated:
+                resolved.append(updated)
+        tokens = resolved
+    return tuple(adapter.expand_flag_macros(tokens, target, data_dir=data_dir))
+
+
 def _verify_post_transform_command(
     adapter: ToolAdapter,
     command: Sequence[Any],
@@ -162,6 +196,8 @@ def _verify_post_transform_command(
     *,
     use_shell: bool = False,
     extra_args_validator: Optional[Callable[[str, Tuple[str, ...]], None]] = None,
+    target: Optional[BaseFinding] = None,
+    data_dir: Optional[str] = None,
 ) -> Tuple[str, ...]:
     """Verify post-transformation command preserves exact authorized_args boundaries."""
     if use_shell:
@@ -184,23 +220,29 @@ def _verify_post_transform_command(
     if not validated_cmd[0]:
         raise PermissionError("Post-transformation command executable cannot be empty.")
 
+    accepted_vectors: list[Tuple[str, ...]] = [authorized_args]
+    if target is not None:
+        expanded = _expand_authorized_macros(adapter, target, authorized_args, data_dir=data_dir)
+        if expanded != authorized_args:
+            accepted_vectors.append(expanded)
+
     cmd_args = tuple(validated_cmd[1:])
-    if cmd_args == authorized_args:
+    if cmd_args in accepted_vectors:
         return tuple(validated_cmd)
 
-    n = len(authorized_args)
-    if n == 0:
-        extra_candidates: list[Tuple[str, ...]] = [cmd_args]
-    else:
-        extra_candidates = [
-            cmd_args[:start] + cmd_args[start + n :]
-            for start in range(len(cmd_args) - n + 1)
-            if cmd_args[start : start + n] == authorized_args
-        ]
-        if not extra_candidates:
-            raise PermissionError(
-                "Post-transformation command arguments do not preserve authorized_args."
-            )
+    extra_candidates: list[Tuple[str, ...]] = []
+    for candidate_args in accepted_vectors:
+        n = len(candidate_args)
+        if n == 0:
+            extra_candidates.append(cmd_args)
+        else:
+            for start in range(len(cmd_args) - n + 1):
+                if cmd_args[start : start + n] == candidate_args:
+                    extra_candidates.append(cmd_args[:start] + cmd_args[start + n :])
+    if not extra_candidates:
+        raise PermissionError(
+            "Post-transformation command arguments do not preserve authorized_args."
+        )
 
     tool_name = getattr(adapter, "name", "") or adapter.__class__.__name__
     if extra_args_validator is None:
@@ -381,6 +423,7 @@ class Executor:
         """
         command = adapter.build_command(target, params)
         if authorized_args is not None:
+            data_dir = getattr(getattr(self._settings, "paths", None), "data_dir", None)
             command = list(
                 _verify_post_transform_command(
                     adapter,
@@ -388,6 +431,8 @@ class Executor:
                     authorized_args,
                     use_shell=use_shell,
                     extra_args_validator=extra_args_validator,
+                    target=target,
+                    data_dir=data_dir,
                 )
             )
         use_container = ContainerizedToolRunner.should_use_container(
