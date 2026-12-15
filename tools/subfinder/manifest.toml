@@ -37,6 +37,14 @@ allowed = ["-d", "-all", "-rate-limit", "-t", "-oJ", "-silent"]
 blocked = ["-oG", "-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-d" = "domain"
+"-all" = "none"
+"-rate-limit" = "int:1:10000"
+"-t" = "int:1:1000"
+"-oJ" = "none"
+"-silent" = "none"
+
 [profiles]
 fast = ["-d", "{domain}"]
 standard = ["-d", "{domain}", "-all"]

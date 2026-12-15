@@ -764,17 +764,37 @@ class ActionGateway:
         if flags_seq is not None and flags_seq:
             from ether.gateway.flags import FlagFirewall, FlagFirewallError
 
+            macro_target = (
+                self._target_from_pik(getattr(target_finding, "pik", {}) or {})
+                if target_finding is not None
+                else ""
+            ) or await self._resolve_entity_target_str(action)
             firewall = FlagFirewall(registry=self.registry)
             try:
-                firewall.validate_arguments(action.tool_name, list(flags_seq), self.policy)
+                firewall.validate_arguments(
+                    action.tool_name,
+                    list(flags_seq),
+                    self.policy,
+                    target=macro_target or None,
+                )
             except FlagFirewallError as fw_err:
                 raise _fail(str(fw_err)) from fw_err
         elif flags_str:
             from ether.gateway.flags import FlagFirewall, FlagFirewallError
 
+            macro_target = (
+                self._target_from_pik(getattr(target_finding, "pik", {}) or {})
+                if target_finding is not None
+                else ""
+            ) or await self._resolve_entity_target_str(action)
             firewall = FlagFirewall(registry=self.registry)
             try:
-                firewall.validate_arguments(action.tool_name, flags_str, self.policy)
+                firewall.validate_arguments(
+                    action.tool_name,
+                    flags_str,
+                    self.policy,
+                    target=macro_target or None,
+                )
             except FlagFirewallError as fw_err:
                 raise _fail(str(fw_err)) from fw_err
 

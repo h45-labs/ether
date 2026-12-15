@@ -29,5 +29,10 @@ allowed = ["-top-ports", "-json", "-host"]
 blocked = ["-oG", "-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-top-ports" = "int:1:65535"
+"-json" = "none"
+"-host" = "target"
+
 [profiles]
 fast = ["-top-ports", "100", "-json"]

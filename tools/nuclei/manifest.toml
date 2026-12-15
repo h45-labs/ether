@@ -37,6 +37,21 @@ allowed = ["-u", "-severity", "-tags", "-jsonl", "-c", "-rate-limit", "-target",
 blocked = ["-oG", "-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-u" = "url"
+"-target" = "target"
+"-severity" = "string"
+"-s" = "string"
+"-tags" = "string"
+"-jsonl" = "none"
+"-j" = "none"
+"-silent" = "none"
+"-exposure" = "none"
+"-c" = "int:1:1000"
+"-rate-limit" = "int:1:100000"
+"-list" = "string"
+"-l" = "string"
+
 [profiles]
 fast = ["-u", "{url}", "-severity", "critical,high", "-tags", "cve", "-jsonl"]
 standard = ["-u", "{url}", "-tags", "tech", "-severity", "info", "-jsonl"]

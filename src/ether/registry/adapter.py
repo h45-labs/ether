@@ -128,7 +128,7 @@ class ToolAdapter(ABC):
         if not params:
             return []
         raw = params.get("flags", [])
-        if isinstance(raw, list):
+        if isinstance(raw, (list, tuple)):
             return [str(f) for f in raw if str(f).strip()]
         if isinstance(raw, str) and raw.strip():
             return shlex.split(raw.strip())

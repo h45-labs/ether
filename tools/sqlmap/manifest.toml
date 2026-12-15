@@ -40,6 +40,18 @@ allowed = ["-u", "--batch", "--banner", "--level", "--risk", "--technique", "--c
 blocked = ["-oG", "-oN", "-oA", "--script", "--proxy", "-iL", "--config", "--eval"]
 compound_delimiters = ["=", ":", ","]
 
+[flags.value_types]
+"-u" = "url"
+"--url" = "url"
+"--batch" = "none"
+"--banner" = "none"
+"--level" = "int:1:5"
+"--risk" = "int:1:3"
+"--technique" = "string"
+"--current-user" = "none"
+"--dbs" = "none"
+"-b" = "none"
+
 [profiles]
 fast = ["-u", "{url}", "--batch", "--banner", "--level=1", "--risk=1"]
 standard = ["-u", "{url}", "--batch", "--technique=BEUST", "--current-user"]
