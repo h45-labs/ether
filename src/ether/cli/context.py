@@ -10,6 +10,7 @@ from ether.config import EtherSettings
 from ether.gateway.gate import GatePolicy
 from ether.graph.store import GraphStore
 from ether.registry.registry import ToolRegistry
+from ether.schemas.power import CallerIdentity
 
 EXIT_SUCCESS = 0
 EXIT_RUNTIME_ERROR = 1
@@ -32,6 +33,7 @@ class CliContext:
     verbose: bool
     policy: GatePolicy
     settings: EtherSettings = field(default_factory=EtherSettings)
+    caller: CallerIdentity = field(default_factory=CallerIdentity.local_cli)
 
     @classmethod
     def from_args(cls, args) -> "CliContext":
@@ -81,6 +83,7 @@ class CliContext:
             verbose=verbose,
             policy=policy,
             settings=settings,
+            caller=CallerIdentity.local_cli(),
         )
 
     @asynccontextmanager

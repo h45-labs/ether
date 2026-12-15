@@ -6,8 +6,10 @@ import logging
 import os
 import shlex
 import shutil
+import sqlite3
 from collections import deque
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Coroutine, Dict, Optional, Tuple
 
 from ether.common import strip_ansi
@@ -139,6 +141,19 @@ class StreamTarpitGuard:
         return False, ""
 
 
+@dataclass(frozen=True)
+class ExecutorRunOutcome:
+    """Per-task process, capture, and interpretation diagnostics from Executor."""
+
+    exit_code: Optional[int] = None
+    parse_errors: int = 0
+    stream_errors: Tuple[str, ...] = ()
+    timed_out: bool = False
+    tarpit_aborted: bool = False
+    cancelled: bool = False
+    capture_complete: bool = True
+
+
 class Executor:
     """Executes tools and manages their lifecycle and output persistence."""
 
@@ -150,12 +165,14 @@ class Executor:
         self._stream_chunk_bytes: int = int(getattr(exec_cfg, "stream_chunk_bytes", 65536))
         self._tarpit_window_sec: float = float(getattr(exec_cfg, "tarpit_window_sec", 15.0))
         self._tarpit_min_bps: float = float(getattr(exec_cfg, "tarpit_min_bps", 10.0))
+        self._stop_grace_sec: float = float(getattr(exec_cfg, "stop_grace_sec", 1.5))
         self._privilege_drop_caps: bool = bool(getattr(exec_cfg, "privilege_drop_caps", False))
         self._privilege_use_netns: bool = bool(getattr(exec_cfg, "privilege_use_netns", False))
         self._netns_cidrs = tuple(getattr(exec_cfg, "privilege_netns_allowed_cidrs", ()))
         self._privilege_uds_path: Optional[str] = getattr(exec_cfg, "privilege_uds_path", None)
         self._active_processes: Dict[str, asyncio.subprocess.Process] = {}
         self._last_exit_codes: Dict[str, int] = {}
+        self._last_run_outcomes: Dict[str, ExecutorRunOutcome] = {}
 
     def check_isolation(self, adapter: ToolAdapter) -> None:
         """In-process adapter overrides cannot execute inside a subprocess namespace."""
@@ -168,6 +185,44 @@ class Executor:
     def get_exit_code(self, task_id: str) -> Optional[int]:
         """Return the last recorded process exit code for a task ID, if available."""
         return self._last_exit_codes.get(task_id)
+
+    def get_run_outcome(self, task_id: str) -> Optional[ExecutorRunOutcome]:
+        """Return the last recorded phase diagnostics for a task ID, if available."""
+        return self._last_run_outcomes.get(task_id)
+
+    async def _terminate_process(
+        self, process: Any, grace_seconds: Optional[float] = None
+    ) -> Optional[int]:
+        """Terminate a subprocess with bounded SIGTERM grace followed by bounded SIGKILL."""
+        if getattr(process, "returncode", None) is not None:
+            return process.returncode
+
+        grace = self._stop_grace_sec if grace_seconds is None else max(0.01, float(grace_seconds))
+        kill_wait = min(grace, 1.0)
+        try:
+            with suppress(ProcessLookupError, OSError):
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=grace)
+                return getattr(process, "returncode", None)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+            if getattr(process, "returncode", None) is None:
+                with suppress(ProcessLookupError, OSError):
+                    process.kill()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=kill_wait)
+                except (asyncio.TimeoutError, TimeoutError):
+                    logger.warning(
+                        "Process %s did not exit within kill bound", getattr(process, "pid", "?")
+                    )
+        except asyncio.CancelledError:
+            if getattr(process, "returncode", None) is None:
+                with suppress(ProcessLookupError, OSError):
+                    process.kill()
+            raise
+        return getattr(process, "returncode", None)
 
     async def run(
         self,
@@ -205,22 +260,26 @@ class Executor:
         await self.stop_task(task_id)
 
     async def stop_task(self, task_id: str) -> None:
-        """Forcefully terminate a specific running task."""
+        """Forcefully terminate a specific running task within a bounded grace period."""
         process = self._active_processes.pop(task_id, None)
-        if process:
-            try:
-                if process.returncode is None:
-                    process.terminate()
-                    await process.wait()
-                logger.info(f"Terminated process for task {task_id}")
-            except Exception as e:
-                logger.error(f"Error terminating process: {e}")
+        if not process:
+            return
+        try:
+            returncode = await self._terminate_process(process)
+            if returncode is not None:
+                self._last_exit_codes[task_id] = returncode
+            logger.info(f"Terminated process for task {task_id} (code={returncode})")
+        except (OSError, RuntimeError, ValueError) as e:
+            logger.error(f"Error terminating process for task {task_id}: {e}")
 
     async def shutdown(self) -> None:
-        """Forcefully terminate all active tool processes."""
+        """Forcefully terminate all active tool processes within bounded time (idempotent)."""
         tasks = list(self._active_processes.keys())
-        for task_id in tasks:
-            await self.stop_task(task_id)
+        if not tasks:
+            return
+        await asyncio.gather(
+            *(self.stop_task(task_id) for task_id in tasks), return_exceptions=True
+        )
 
     async def run_tool(
         self,
@@ -319,7 +378,29 @@ class Executor:
         spooler = LogSpooler(log_file_path) if (log_file_path and not on_output) else None
         tarpit_guard = StreamTarpitGuard(window_seconds=15.0)
         tarpit_flag = [False]
+        timed_out_flag = [False]
+        cancelled_flag = [False]
+        parse_errors = [0]
         stream_errors: list[Exception] = []
+
+        async def _parse_collapsed_line(collapsed: str) -> None:
+            try:
+                async for finding in adapter.parse_output(
+                    collapsed, target, context=parsing_context
+                ):
+                    tarpit_guard.record_finding(asyncio.get_event_loop().time())
+                    await finding_queue.put(finding)
+            except (
+                ValueError,
+                TypeError,
+                LookupError,
+                AttributeError,
+                UnicodeError,
+                ArithmeticError,
+                RuntimeError,
+            ) as parse_e:
+                parse_errors[0] += 1
+                logger.error(f"Error parsing line '{collapsed}': {parse_e}")
 
         async def _drain_stream(stream, callback, is_stdout=True):
             buffer = ""
@@ -341,11 +422,7 @@ class Executor:
                         if buffer and is_stdout:
                             final_line = buffer.split("\r")[-1].strip()
                             if final_line:
-                                async for finding in adapter.parse_output(
-                                    final_line, target, context=parsing_context
-                                ):
-                                    tarpit_guard.record_finding(asyncio.get_event_loop().time())
-                                    await finding_queue.put(finding)
+                                await _parse_collapsed_line(final_line)
                         break
 
                     # Inline tarpit anomaly detection (slow drip or infinite banner loops)
@@ -363,12 +440,7 @@ class Executor:
                                 await callback(msg)
                             elif on_output:
                                 await on_output(msg)
-                            if process.returncode is None:
-                                process.terminate()
-                                try:
-                                    await asyncio.wait_for(process.wait(), timeout=2.0)
-                                except Exception:
-                                    process.kill()
+                            await self._terminate_process(process, grace_seconds=2.0)
                             break
 
                     if not raw_text:
@@ -400,18 +472,20 @@ class Executor:
                                 collapsed = line.split("\r")[-1].strip()
                                 if not collapsed:
                                     continue
-                                try:
-                                    async for finding in adapter.parse_output(
-                                        collapsed, target, context=parsing_context
-                                    ):
-                                        tarpit_guard.record_finding(asyncio.get_event_loop().time())
-                                        await finding_queue.put(finding)
-                                except Exception as parse_e:
-                                    logger.error(f"Error parsing line '{collapsed}': {parse_e}")
+                                await _parse_collapsed_line(collapsed)
 
                     # Explicitly yield control to the asyncio event loop in tight streaming loops
                     await asyncio.sleep(self._loop_yield_sec)
-            except Exception as e:
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                UnicodeError,
+                LookupError,
+                ArithmeticError,
+            ) as e:
                 stream_errors.append(e)
                 # A failed sink leaves a writer blocked on a full pipe. Stop it and
                 # release buffered output without re-entering the failed callback.
@@ -441,16 +515,12 @@ class Executor:
                     timeout_seconds is not None
                     and (asyncio.get_event_loop().time() - start_time) > timeout_seconds
                 ):
+                    timed_out_flag[0] = True
                     if on_output:
                         await on_output(
                             f"\n[TIMEOUT] Tool execution exceeded {timeout_seconds} seconds. Terminating process...\n"
                         )
-                    if process.returncode is None:
-                        process.terminate()
-                        try:
-                            await asyncio.wait_for(process.wait(), timeout=1.0)
-                        except Exception:
-                            process.kill()
+                    await self._terminate_process(process, grace_seconds=1.0)
                     while not finding_queue.empty():
                         yield finding_queue.get_nowait()
                     raise TimeoutError(f"Tool execution timed out after {timeout_seconds} seconds.")
@@ -480,8 +550,7 @@ class Executor:
                 yield finding
 
         except asyncio.CancelledError:
-            if process.returncode is None:
-                process.terminate()
+            cancelled_flag[0] = True
             raise
         finally:
             if tracking_id:
@@ -491,16 +560,29 @@ class Executor:
             stdout_task.cancel()
             stderr_task.cancel()
 
-            if process.returncode is None:
-                try:
-                    process.terminate()
-                    await process.wait()
-                except Exception:
-                    pass
+            await self._terminate_process(process)
 
             await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
             if spooler:
                 spooler.close()
+
+            if tracking_id:
+                if process.returncode is not None:
+                    self._last_exit_codes[tracking_id] = process.returncode
+                self._last_run_outcomes[tracking_id] = ExecutorRunOutcome(
+                    exit_code=process.returncode,
+                    parse_errors=parse_errors[0],
+                    stream_errors=tuple(str(err) for err in stream_errors),
+                    timed_out=timed_out_flag[0],
+                    tarpit_aborted=tarpit_flag[0],
+                    cancelled=cancelled_flag[0],
+                    capture_complete=(
+                        not stream_errors
+                        and not timed_out_flag[0]
+                        and not tarpit_flag[0]
+                        and not cancelled_flag[0]
+                    ),
+                )
 
             if tarpit_flag[0] and self.store and hasattr(self.store, "upsert_node_belief"):
                 try:
@@ -512,11 +594,15 @@ class Executor:
                         is_tarpit=1,
                         indicators=["inline_stream_tarpit"],
                     )
-                except Exception as store_e:
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    sqlite3.Error,
+                ) as store_e:
                     logger.error(f"Failed to record tarpit belief: {store_e}")
-
-        if tracking_id and process.returncode is not None:
-            self._last_exit_codes[tracking_id] = process.returncode
 
         if stream_errors:
             raise stream_errors[0]

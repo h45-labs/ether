@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiosqlite
@@ -25,13 +26,18 @@ class VectorIndex:
 
     async def load_extension(self, conn: aiosqlite.Connection) -> None:
         """Attempt to load sqlite-vec extension into the connection if available."""
-        if sqlite_vec is not None:
+        if sqlite_vec is None or not self.sqlite_vec_available:
+            self.sqlite_vec_available = False
+            return
+        try:
+            await conn.enable_load_extension(True)
             try:
-                await conn.enable_load_extension(True)
                 await conn.load_extension(sqlite_vec.loadable_path())
+            finally:
                 await conn.enable_load_extension(False)
-            except Exception as e:
-                logger.warning(f"Could not load sqlite-vec extension: {e}")
+        except (AttributeError, OSError, sqlite3.Error):
+            self.sqlite_vec_available = False
+            logger.warning("Optional vector index unavailable, using exact graph reads only")
 
     async def sync_node_embeddings(
         self,
@@ -45,7 +51,7 @@ class VectorIndex:
         The legacy existing_node_ids hint is accepted for compatibility. A vector
         can exist before its graph node, so replacement uses the vector key alone.
         """
-        if sqlite_vec is None or not node_texts:
+        if not self.sqlite_vec_available or sqlite_vec is None or not node_texts:
             return
 
         engine = get_embedding_engine()
@@ -78,7 +84,7 @@ class VectorIndex:
         session_id: str = "",
     ) -> int:
         """Compute and store offline vector embeddings for a batch of findings in vec_findings."""
-        if not findings or sqlite_vec is None:
+        if not findings or not self.sqlite_vec_available or sqlite_vec is None:
             return 0
 
         engine = get_embedding_engine()
@@ -141,7 +147,7 @@ class VectorIndex:
         include_stale: bool = False,
     ) -> List[Dict[str, Any]]:
         """Semantic search against session findings using offline vector embeddings."""
-        if not query or not query.strip() or sqlite_vec is None:
+        if not query or not query.strip() or not self.sqlite_vec_available or sqlite_vec is None:
             return []
 
         engine = get_embedding_engine()
@@ -200,7 +206,7 @@ class VectorIndex:
 
     async def delete_workspace_vectors(self, db: aiosqlite.Connection, workspace_id: str) -> None:
         """Delete vectors associated with a workspace."""
-        if sqlite_vec is not None:
+        if self.sqlite_vec_available and sqlite_vec is not None:
             try:
                 await db.execute(
                     """DELETE FROM vec_findings WHERE session_id IN (
@@ -213,7 +219,7 @@ class VectorIndex:
 
     async def delete_session_vectors(self, db: aiosqlite.Connection, session_id: str) -> None:
         """Delete vectors associated with a session."""
-        if sqlite_vec is not None:
+        if self.sqlite_vec_available and sqlite_vec is not None:
             try:
                 await db.execute(
                     "DELETE FROM vec_findings WHERE session_id = ?",
@@ -226,7 +232,7 @@ class VectorIndex:
         self, db: aiosqlite.Connection, session_id: str, cutoff: str
     ) -> None:
         """Delete vectors for stale nodes older than cutoff."""
-        if sqlite_vec is not None:
+        if self.sqlite_vec_available and sqlite_vec is not None:
             try:
                 await db.execute(
                     """DELETE FROM vec_findings

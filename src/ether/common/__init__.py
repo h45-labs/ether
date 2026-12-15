@@ -9,6 +9,7 @@ from ether.common.algorithms import (
     IPRadixTrie,
     MinHash,
     knapsack_01,
+    top_k_budget,
 )
 from ether.common.crypto import (
     CryptoError,
@@ -56,6 +57,7 @@ __all__ = [
     "knapsack_01",
     "sanitize_untrusted_output",
     "strip_ansi",
+    "top_k_budget",
     "wipe_buffer",
     "wipe_credentials",
 ]

@@ -12,7 +12,7 @@ from ether.registry.adapter import ToolAdapter
 from ether.registry.registry import ToolRegistry
 from ether.schemas.base import BaseFinding
 from ether.schemas.network import NetworkHost
-from ether.schemas.power import ActionRequest
+from ether.schemas.power import ActionRequest, CallerIdentity
 from tests.unit.test_execution_session import FakeInMemoryRunner
 
 
@@ -162,6 +162,7 @@ async def test_execution_session_executes_native_coroutine():
     from uuid import UUID
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=UUID(sess_id),
         tool_name="dummy_tier_a",
         target_entity_id=target_node_id,

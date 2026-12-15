@@ -31,7 +31,7 @@ def test_shortest_attack_path():
     ]
     edges = [
         {"source_id": "dns_1", "target_id": "host_1", "relation_type": "resolves_to"},
-        {"source_id": "host_1", "target_id": "web_1", "relation_type": "hosts"},
+        {"source_id": "host_1", "target_id": "web_1", "relation_type": "hosts_endpoint"},
         {"source_id": "web_1", "target_id": "vuln_1", "relation_type": "vulnerable_to"},
         {"source_id": "vuln_1", "target_id": "cred_1", "relation_type": "yields"},
     ]
@@ -112,7 +112,7 @@ def test_critical_asset_identification():
         },
         {
             "id": "node_internal",
-            "schema_type": "host_internal",
+            "schema_type": "network.host",
             "data_json": "{}",
             "pik_json": "{}",
         },
@@ -125,7 +125,7 @@ def test_critical_asset_identification():
     assert "node_cred" in critical_ids
     assert "node_vuln_crit" in critical_ids
     assert "node_ssh" in critical_ids
-    assert "node_internal" in critical_ids
+    assert "node_internal" not in critical_ids
     assert "node_vuln_low" not in critical_ids
     assert "node_custom_port" not in critical_ids
 

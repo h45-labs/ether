@@ -56,9 +56,51 @@ class AuthContext:
     transport: str = "http"
     client_ip: str = "127.0.0.1"
     mtls_fingerprint: Optional[str] = None
+    auth_method: str = "hmac_bearer"
+    principal_type: str = "agent"
 
     def has_scope(self, operation: OperationType) -> bool:
         return operation.value in self.scopes or "*" in self.scopes
+
+    def to_caller_identity(self) -> Any:
+        """Convert verified transport AuthContext into an immutable CallerIdentity."""
+        from ether.schemas.power import (
+            CallerIdentity,
+            InterfaceType,
+            PrincipalType,
+            TrustSource,
+        )
+
+        if self.transport == "stdio":
+            return CallerIdentity(
+                principal_id=self.subject,
+                principal_type=PrincipalType.AGENT,
+                interface=InterfaceType.MCP_STDIO,
+                trust_source=TrustSource.LOCAL_STDIO,
+                authenticated=True,
+                scopes=tuple(sorted(self.scopes)),
+            )
+
+        trust_map = {
+            "static_admin_token": TrustSource.STATIC_ADMIN_TOKEN,
+            "hmac_bearer": TrustSource.HMAC_BEARER,
+            "mtls": TrustSource.MTLS,
+        }
+        trust_source = trust_map.get(self.auth_method, TrustSource.UNVERIFIED)
+        try:
+            ptype = PrincipalType(self.principal_type)
+        except ValueError:
+            ptype = PrincipalType.AGENT
+        return CallerIdentity(
+            principal_id=self.subject,
+            principal_type=ptype,
+            interface=InterfaceType.MCP_HTTP,
+            trust_source=trust_source,
+            authenticated=True,
+            scopes=tuple(sorted(self.scopes)),
+            client_ip=self.client_ip,
+            mtls_fingerprint=self.mtls_fingerprint,
+        )
 
 
 class AuthError(PermissionError):
@@ -130,6 +172,8 @@ class SecurityMiddleware:
             scopes=frozenset(scopes),
             transport="stdio",
             client_ip="127.0.0.1",
+            auth_method="local_stdio",
+            principal_type="agent",
         )
 
     def issue_token(
@@ -235,6 +279,8 @@ class SecurityMiddleware:
                 transport="http",
                 client_ip=client_ip,
                 mtls_fingerprint=mtls_fp,
+                auth_method="static_admin_token",
+                principal_type="integration",
             )
         else:
             claims = self._verify_hmac_token(token)
@@ -246,6 +292,8 @@ class SecurityMiddleware:
                 transport="http",
                 client_ip=client_ip,
                 mtls_fingerprint=mtls_fp,
+                auth_method="hmac_bearer",
+                principal_type=str(claims.get("principal_type", "agent")),
             )
 
         if not ctx.has_scope(operation):

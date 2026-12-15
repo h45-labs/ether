@@ -12,8 +12,8 @@ import re
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from datetime import UTC, datetime
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import aiosqlite
 
@@ -25,9 +25,16 @@ except ImportError:
 from ether.graph.decay import TemporalDecayEngine
 from ether.graph.identity import IdentityAnchoringEngine
 from ether.graph.merger import _hydrate_node_row
+from ether.graph.query import (
+    DEFAULT_NODE_ORDER_BY,
+    DEFAULT_QUERY_LIMIT,
+    query_nodes_projected,
+    traverse_edges_cte,
+)
 from ether.graph.timeline import ActionTimelineRepository
 from ether.graph.vector_index import VectorIndex
 from ether.graph.write_queue import UpsertResult, WriteQueue
+from ether.schemas import vocabulary as vocab
 from ether.schemas.base import BaseFinding
 from ether.schemas.power import ActionRequest
 
@@ -126,6 +133,9 @@ CREATE INDEX IF NOT EXISTS idx_notes_scope ON notes(scope_type, scope_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_session_updated ON nodes(session_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_nodes_session_action ON nodes(session_id, action_id);
 CREATE INDEX IF NOT EXISTS idx_edges_session_action ON edges(session_id, action_id);
+"""
+
+VECTOR_DDL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS vec_findings USING vec0(
     id text primary key,
     session_id text partition key,
@@ -276,12 +286,15 @@ class GraphStore:
             )
             row = await cursor.fetchone()
             if (
-                row
+                self.vector_index.sqlite_vec_available
+                and row
                 and row[0]
                 and ("session_id" not in row[0] or "id text primary key" not in row[0].lower())
             ):
                 await db.execute("DROP TABLE IF EXISTS vec_findings")
             await db.executescript(SCHEMA_DDL)
+            if self.vector_index.sqlite_vec_available:
+                await db.execute(VECTOR_DDL)
             await db.commit()
 
     async def check_integrity(self) -> tuple[str, list[str]]:
@@ -430,6 +443,26 @@ class GraphStore:
                     "INSERT INTO sessions (id, workspace_id, name, status) VALUES (?, ?, ?, ?)",
                     (sess_id, ws_id, session_name, "SYSTEM"),
                 )
+                await db.execute(
+                    """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        sess_id,
+                        "system.session.created",
+                        "{}",
+                        f"Session '{session_name}' created",
+                        json.dumps(
+                            {
+                                "action": "session.created",
+                                "workspace_id": ws_id,
+                                "name": session_name,
+                                "status": "SYSTEM",
+                            },
+                            sort_keys=True,
+                        ),
+                        json.dumps({"status": "completed"}),
+                    ),
+                )
 
             return ws_id, sess_id
 
@@ -519,6 +552,26 @@ class GraphStore:
                 "INSERT INTO sessions (id, workspace_id, name) VALUES (?, ?, ?)",
                 (actual_session_id, workspace_id, name),
             )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    actual_session_id,
+                    "system.session.created",
+                    "{}",
+                    f"Session '{name}' created",
+                    json.dumps(
+                        {
+                            "action": "session.created",
+                            "workspace_id": workspace_id,
+                            "name": name,
+                            "status": "ACTIVE",
+                        },
+                        sort_keys=True,
+                    ),
+                    json.dumps({"status": "completed"}),
+                ),
+            )
 
         await self._run_write(_op)
         return actual_session_id
@@ -526,6 +579,21 @@ class GraphStore:
     async def rename_session(self, session_id: str, new_name: str) -> None:
         async def _op(db: aiosqlite.Connection) -> None:
             await db.execute("UPDATE sessions SET name = ? WHERE id = ?", (new_name, session_id))
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.session.renamed",
+                    "{}",
+                    f"Session renamed to '{new_name}'",
+                    json.dumps(
+                        {"action": "session.renamed", "name": new_name},
+                        sort_keys=True,
+                    ),
+                    json.dumps({"status": "completed"}),
+                ),
+            )
 
         await self._run_write(_op, session_id=session_id)
 
@@ -586,6 +654,18 @@ class GraphStore:
                 "UPDATE sessions SET status = 'CLOSED', closed_at = CURRENT_TIMESTAMP WHERE id = ?",
                 (session_id,),
             )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.session.closed",
+                    "{}",
+                    "Session sealed and closed",
+                    json.dumps({"action": "session.closed"}, sort_keys=True),
+                    json.dumps({"status": "CLOSED"}),
+                ),
+            )
 
         await self._run_write(_op, session_id=session_id, enforce_open=False)
 
@@ -634,6 +714,18 @@ class GraphStore:
             await db.execute(
                 "UPDATE sessions SET status = 'ACTIVE', closed_at = NULL WHERE id = ?",
                 (session_id,),
+            )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.session.reopened",
+                    "{}",
+                    "Session reopened",
+                    json.dumps({"action": "session.reopened"}, sort_keys=True),
+                    json.dumps({"status": "ACTIVE"}),
+                ),
             )
 
         await self._run_write(_op, session_id=session_id, enforce_open=False)
@@ -718,6 +810,31 @@ class GraphStore:
                 """,
                 (scope_type, str(scope_id), content),
             )
+            if scope_type in ("session", "learning"):
+                cursor = await db.execute(
+                    "SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (str(scope_id),)
+                )
+                if await cursor.fetchone():
+                    await db.execute(
+                        """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (
+                            str(scope_id),
+                            "system.notes.saved",
+                            "{}",
+                            f"Saved {scope_type} notes",
+                            json.dumps(
+                                {
+                                    "action": "notes.saved",
+                                    "scope_type": scope_type,
+                                    "scope_id": str(scope_id),
+                                    "content": content,
+                                },
+                                sort_keys=True,
+                            ),
+                            json.dumps({"status": "completed"}),
+                        ),
+                    )
 
         target_session_id = str(scope_id) if scope_type in ("session", "learning") else None
         await self._run_write(_op, session_id=target_session_id)
@@ -729,6 +846,21 @@ class GraphStore:
             await db.execute(
                 "UPDATE sessions SET workspace_id = ? WHERE id = ?",
                 (target_workspace_id, session_id),
+            )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.session.moved",
+                    "{}",
+                    f"Session moved to workspace '{target_workspace_id}'",
+                    json.dumps(
+                        {"action": "session.moved", "workspace_id": target_workspace_id},
+                        sort_keys=True,
+                    ),
+                    json.dumps({"status": "completed"}),
+                ),
             )
 
         await self._run_write(_op, session_id=session_id)
@@ -827,6 +959,12 @@ class GraphStore:
         assoc_nodes: Dict[str, tuple] = {}
         assoc_edges: set = set()
 
+        batch_id = str(uuid.uuid4())
+        finding_action_payload_dict: Dict[str, Any] = {"batch_id": batch_id}
+        if action_id is not None:
+            finding_action_payload_dict["action_id"] = action_id
+        finding_action_payload = json.dumps(finding_action_payload_dict, sort_keys=True)
+
         for finding in findings:
             node_id = self.generate_node_id(finding.schema_type, finding.pik)
             node_ids.append(node_id)
@@ -837,7 +975,7 @@ class GraphStore:
                     finding.schema_type,
                     finding.model_dump_json(),
                     f"Discovered {finding.schema_type}",
-                    "{}",
+                    finding_action_payload,
                     "{}",
                 )
             )
@@ -880,37 +1018,37 @@ class GraphStore:
                 parent_edges.add((session_id, parent_id, node_id, p.via))
             else:
                 # Deterministic automatic edge wiring (Ticket 08)
-                if finding.schema_type == "network.service":
+                if finding.schema_type == vocab.SERVICE:
                     hip = (
                         finding.pik.get("host_ip")
                         or finding.data.get("host_ip")
                         or finding.pik.get("ip")
                     )
                     if hip:
-                        p_id = self.generate_node_id("network.host", {"ip": hip})
+                        p_id = self.generate_node_id(vocab.HOST, {"ip": hip})
                         parent_nodes[p_id] = (
                             session_id,
                             p_id,
-                            "network.host",
+                            vocab.HOST,
                             json.dumps({"ip": hip}),
                             "{}",
                         )
-                        parent_edges.add((session_id, p_id, node_id, "hosts_service"))
-                elif finding.schema_type == "web.endpoint":
+                        parent_edges.add((session_id, p_id, node_id, vocab.HOSTS_SERVICE))
+                elif finding.schema_type == vocab.ENDPOINT:
                     hip = finding.data.get("host_ip") or finding.pik.get("host_ip")
                     port = finding.data.get("port") or finding.pik.get("port")
                     if hip and port:
                         svc_pik = {"host_ip": hip, "port": int(port), "protocol": "tcp"}
-                        p_id = self.generate_node_id("network.service", svc_pik)
+                        p_id = self.generate_node_id(vocab.SERVICE, svc_pik)
                         parent_nodes[p_id] = (
                             session_id,
                             p_id,
-                            "network.service",
+                            vocab.SERVICE,
                             json.dumps(svc_pik),
                             "{}",
                         )
-                        parent_edges.add((session_id, p_id, node_id, "hosts_endpoint"))
-                elif finding.schema_type in ("vulnerability", "cve"):
+                        parent_edges.add((session_id, p_id, node_id, vocab.HOSTS_ENDPOINT))
+                elif finding.schema_type in vocab.VULNERABILITIES:
                     hip = (
                         finding.data.get("host_ip")
                         or finding.pik.get("host_ip")
@@ -919,36 +1057,36 @@ class GraphStore:
                     port = finding.data.get("port") or finding.pik.get("port")
                     url = finding.data.get("url") or finding.pik.get("url")
                     if url:
-                        ep_id = self.generate_node_id("web.endpoint", {"url": url})
+                        ep_id = self.generate_node_id(vocab.ENDPOINT, {"url": url})
                         parent_nodes[ep_id] = (
                             session_id,
                             ep_id,
-                            "web.endpoint",
+                            vocab.ENDPOINT,
                             json.dumps({"url": url}),
                             "{}",
                         )
-                        parent_edges.add((session_id, ep_id, node_id, "has_vulnerability"))
+                        parent_edges.add((session_id, ep_id, node_id, vocab.HAS_VULNERABILITY))
                     elif hip and port:
                         svc_pik = {"host_ip": hip, "port": int(port), "protocol": "tcp"}
-                        p_id = self.generate_node_id("network.service", svc_pik)
+                        p_id = self.generate_node_id(vocab.SERVICE, svc_pik)
                         parent_nodes[p_id] = (
                             session_id,
                             p_id,
-                            "network.service",
+                            vocab.SERVICE,
                             json.dumps(svc_pik),
                             "{}",
                         )
-                        parent_edges.add((session_id, p_id, node_id, "has_vulnerability"))
+                        parent_edges.add((session_id, p_id, node_id, vocab.HAS_VULNERABILITY))
                     elif hip:
-                        p_id = self.generate_node_id("network.host", {"ip": hip})
+                        p_id = self.generate_node_id(vocab.HOST, {"ip": hip})
                         parent_nodes[p_id] = (
                             session_id,
                             p_id,
-                            "network.host",
+                            vocab.HOST,
                             json.dumps({"ip": hip}),
                             "{}",
                         )
-                        parent_edges.add((session_id, p_id, node_id, "has_vulnerability"))
+                        parent_edges.add((session_id, p_id, node_id, vocab.HAS_VULNERABILITY))
 
             for assoc in finding.associations:
                 assoc_id = self.generate_node_id(assoc.target_type, assoc.target_pik)
@@ -1234,9 +1372,33 @@ class GraphStore:
         self, session_id: str, now: Optional[datetime] = None
     ) -> Dict[str, Any]:
         """Deterministically evaluate and reconcile temporal state decay for a session."""
+        effective_now = now if now is not None else TemporalDecayEngine.current_time()
+        if effective_now.tzinfo is None:
+            effective_now = effective_now.replace(tzinfo=UTC)
 
         async def _op(db: aiosqlite.Connection) -> Dict[str, Any]:
-            return await TemporalDecayEngine.reconcile_state_decay(db, session_id, now=now)
+            result = await TemporalDecayEngine.reconcile_state_decay(
+                db, session_id, now=effective_now
+            )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.decay.reconciled",
+                    "{}",
+                    f"Reconciled state decay ({result['reconciled_count']} transitions)",
+                    json.dumps(
+                        {"action": "decay.reconciled", "now": effective_now.isoformat()},
+                        sort_keys=True,
+                    ),
+                    json.dumps(
+                        {"status": "completed", "reconciled_count": result["reconciled_count"]},
+                        sort_keys=True,
+                    ),
+                ),
+            )
+            return result
 
         return await self._run_write(_op, session_id=session_id)
 
@@ -1244,11 +1406,38 @@ class GraphStore:
         self, session_id: str, max_age_seconds: int = 604800, now: Optional[datetime] = None
     ) -> int:
         """Permanently delete stale nodes and their cascading edges older than max_age_seconds."""
+        effective_now = now if now is not None else TemporalDecayEngine.current_time()
+        if effective_now.tzinfo is None:
+            effective_now = effective_now.replace(tzinfo=UTC)
 
         async def _op(db: aiosqlite.Connection) -> int:
-            return await TemporalDecayEngine.prune_stale_nodes(
-                db, session_id, self.vector_index, max_age_seconds=max_age_seconds, now=now
+            pruned = await TemporalDecayEngine.prune_stale_nodes(
+                db,
+                session_id,
+                self.vector_index,
+                max_age_seconds=max_age_seconds,
+                now=effective_now,
             )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.nodes.pruned",
+                    "{}",
+                    f"Pruned {pruned} stale node(s)",
+                    json.dumps(
+                        {
+                            "action": "nodes.pruned",
+                            "max_age_seconds": max_age_seconds,
+                            "now": effective_now.isoformat(),
+                        },
+                        sort_keys=True,
+                    ),
+                    json.dumps({"status": "completed", "pruned_count": pruned}, sort_keys=True),
+                ),
+            )
+            return pruned
 
         return await self._run_write(_op, session_id=session_id)
 
@@ -1281,6 +1470,25 @@ class GraphStore:
                        action_id = COALESCE(excluded.action_id, edges.action_id),
                        updated_at = CURRENT_TIMESTAMP""",
                 [(session_id, r[0], r[1], r[2], action_id) for r in edges],
+            )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.edges.added",
+                    "{}",
+                    f"Added {len(edges)} edge(s)",
+                    json.dumps(
+                        {
+                            "action": "edges.added",
+                            "edges": [[r[0], r[1], r[2]] for r in edges],
+                            "action_id": action_id,
+                        },
+                        sort_keys=True,
+                    ),
+                    json.dumps({"status": "completed", "count": len(edges)}, sort_keys=True),
+                ),
             )
 
         await self._run_write(_insert_edges_op, session_id=session_id)
@@ -1355,6 +1563,55 @@ class GraphStore:
             row = await cursor.fetchone()
             return self._hydrate_row(row) if row else None
 
+    async def query_nodes(
+        self,
+        where: Optional[Mapping[str, Any]] = None,
+        projection: Optional[Sequence[str]] = None,
+        limit: int = DEFAULT_QUERY_LIMIT,
+        *,
+        session_id: Optional[str] = None,
+        offset: int = 0,
+        order_by: Sequence[Tuple[str, str]] = DEFAULT_NODE_ORDER_BY,
+        include_stale: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Execute a strict, parameterized, bounded projected query on session nodes."""
+        async with self._get_read_conn() as db:
+            return await query_nodes_projected(
+                db,
+                where=where,
+                projection=projection,
+                limit=limit,
+                session_id=session_id,
+                offset=offset,
+                order_by=order_by,
+                include_stale=include_stale,
+                crypto_engine=self._crypto_engine,
+            )
+
+    async def traverse_edges(
+        self,
+        session_id: str,
+        start_node_id: str,
+        *,
+        direction: str = "outbound",
+        relation_types: Optional[Sequence[str]] = None,
+        max_depth: int = 3,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Traverse session edges from start_node_id via a cycle-safe recursive CTE."""
+        async with self._get_read_conn() as db:
+            return await traverse_edges_cte(
+                db,
+                session_id=session_id,
+                start_node_id=start_node_id,
+                direction=direction,
+                relation_types=relation_types,
+                max_depth=max_depth,
+                limit=limit,
+                offset=offset,
+            )
+
     async def update_node_data(
         self, session_id: str, node_id: str, updates: Dict[str, Any]
     ) -> None:
@@ -1372,6 +1629,25 @@ class GraphStore:
             await db.execute(
                 "UPDATE nodes SET data_json = ? WHERE session_id = ? AND id = ?",
                 (json.dumps(current_data), session_id, node_id),
+            )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.node.data_updated",
+                    "{}",
+                    f"Updated node data for {node_id}",
+                    json.dumps(
+                        {
+                            "action": "node.data_updated",
+                            "node_id": node_id,
+                            "updates": updates,
+                        },
+                        sort_keys=True,
+                    ),
+                    json.dumps({"status": "completed"}),
+                ),
             )
 
         await self._run_write(_op, session_id=session_id)
@@ -1512,7 +1788,12 @@ class GraphStore:
                     """
                     INSERT OR IGNORE INTO dest.event_log (id, session_id, timestamp, action_payload, result_payload, human_readable, schema_type, finding_json, closed)
                     SELECT id, session_id, timestamp,
-                           CASE WHEN :redact THEN ether_export_json(action_payload) ELSE action_payload END,
+                           CASE
+                               WHEN :redact AND schema_type = 'system.notes.saved' AND json_extract(action_payload, '$.content') != ''
+                               THEN json_set(ether_export_json(action_payload), '$.content', '[REDACTED]')
+                               WHEN :redact THEN ether_export_json(action_payload)
+                               ELSE action_payload
+                           END,
                            CASE WHEN :redact THEN ether_export_json(result_payload) ELSE result_payload END,
                            CASE WHEN :redact AND human_readable != '' THEN '[REDACTED]' ELSE human_readable END,
                            schema_type,
@@ -1832,6 +2113,21 @@ class GraphStore:
                     updated_at = CURRENT_TIMESTAMP
                 """,
                 rows,
+            )
+            await db.execute(
+                """INSERT INTO event_log (session_id, schema_type, finding_json, human_readable, action_payload, result_payload)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    "system.beliefs.upserted",
+                    "{}",
+                    f"Upserted {len(beliefs)} node belief(s)",
+                    json.dumps(
+                        {"action": "beliefs.upserted", "beliefs": beliefs},
+                        sort_keys=True,
+                    ),
+                    json.dumps({"status": "completed", "count": len(beliefs)}, sort_keys=True),
+                ),
             )
 
         await self._run_write(_op, session_id=session_id)

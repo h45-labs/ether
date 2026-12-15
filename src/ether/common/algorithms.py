@@ -9,6 +9,7 @@ This unified deep module provides foundational data structures and discrete algo
 """
 
 import hashlib
+import heapq
 import ipaddress
 import math
 import struct
@@ -407,4 +408,101 @@ def knapsack_01(
             curr_w -= weights[i - 1]
 
     selected.reverse()
+    return selected
+
+
+# ============================================================================
+# 6. Bounded Top-K Heap Selection Optimizer
+# ============================================================================
+
+
+class _ReverseStr:
+    """Wrapper reversing string ordering for bounded max-selection min-heaps."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def __lt__(self, other: "_ReverseStr") -> bool:
+        return self.value > other.value
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _ReverseStr) and self.value == other.value
+
+
+def top_k_budget(
+    items: Sequence[T],
+    max_weight: int,
+    weight_fn: Callable[[T], int],
+    value_fn: Callable[[T], float],
+    identity_fn: Optional[Callable[[T], str]] = None,
+) -> List[T]:
+    """Select highest-utility items within `max_weight` using bounded O(N log K) heap selection.
+
+    Ranking rule:
+    1. Higher utility (`value_fn(item)`) first.
+    2. Deterministic tie-break on stable identity (`identity_fn(item)` ascending, or input index).
+
+    When `identity_fn` is provided, repeated entries with the same identity are deduplicated,
+    retaining the highest-utility entry (and deterministic tie-break).
+    """
+    if max_weight <= 0 or not items:
+        return []
+
+    if identity_fn is not None:
+        best_by_id: Dict[str, tuple[float, int, int, T]] = {}
+        for idx, item in enumerate(items):
+            w = max(1, int(weight_fn(item)))
+            if w > max_weight:
+                continue
+            ident = identity_fn(item)
+            val = float(value_fn(item))
+            existing = best_by_id.get(ident)
+            if existing is None or val > existing[0]:
+                best_by_id[ident] = (val, w, idx, item)
+        candidates = (
+            (val, ident, w, idx, item) for ident, (val, w, idx, item) in best_by_id.items()
+        )
+    else:
+        candidates = (
+            (float(value_fn(item)), f"{idx:012d}", max(1, int(weight_fn(item))), idx, item)
+            for idx, item in enumerate(items)
+        )
+
+    # Since every item has weight >= 1, at most `max_weight` items can fit in the budget.
+    k_cap = max_weight
+    top_heap: List[tuple[float, _ReverseStr, int, int, T]] = []
+
+    for val, ident, w, idx, item in candidates:
+        if w > max_weight:
+            continue
+        rev_ident = _ReverseStr(ident)
+        if len(top_heap) < k_cap:
+            heapq.heappush(top_heap, (val, rev_ident, -idx, w, item))
+        else:
+            worst_val, worst_rev_ident, worst_neg_idx, _, _ = top_heap[0]
+            if val > worst_val or (
+                val == worst_val
+                and (
+                    rev_ident > worst_rev_ident
+                    or (rev_ident == worst_rev_ident and -idx > worst_neg_idx)
+                )
+            ):
+                heapq.heapreplace(top_heap, (val, rev_ident, -idx, w, item))
+
+    if not top_heap:
+        return []
+
+    ranked = sorted(top_heap, key=lambda x: (-x[0], x[1].value, -x[2]))
+
+    selected: List[T] = []
+    used_weight = 0
+    for _, _, _, w, item in ranked:
+        if used_weight + w <= max_weight:
+            selected.append(item)
+            used_weight += w
+            if used_weight == max_weight:
+                break
+
     return selected

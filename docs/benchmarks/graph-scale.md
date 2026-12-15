@@ -1,0 +1,39 @@
+# Graph scale and low-resource verification
+
+Run the advisory Linux workload from the repository root with temporary storage.
+
+```sh
+PYTHONPATH=src .venv/bin/python scripts/bench_graph_scale.py \
+  --sizes 1000,10000,100000 --seed 42 --warmup 1 --samples 3 \
+  --budget 2000 --profile paired --storage tempfile --json
+PYTHONPATH=src .venv/bin/python scripts/bench_graph_scale.py --negative-control
+```
+
+Each input service creates one implicit host. The last service and host belong to the diff action. The requested size counts both kinds of node. Throughput counts input findings per second. The timed query returns the first 100 service IDs and statuses in ID order. The harness checks those IDs against a separate full load, checks the service and total counts, and checks a second session for leakage. Timeline replay measures reading events. The separate SessionReplayer tests check canonical reconstruction.
+
+The constrained run disables sqlite-vec before opening SQLite and sets a 512 KiB page cache, file-backed temporary storage, no memory mapping and one SQLite worker. Exact reads must still work. Semantic search returns an empty list when the vector index is unavailable. The SQLite settings do not enforce an OS memory ceiling.
+
+RSS deltas start after fixture allocation. The ingest delta excludes subsequent full reads. The peak metric measures the increase in the process high-water mark, so repeated samples can reuse a previous peak. Compare fresh processes for independent peak measurements.
+
+## Snapshot selection
+
+The score accounts for schema, severity, status and matching objective terms. Ties prefer the smaller SHA-256 identity. The greedy pass charges at least one estimated token per finding, using serialized characters divided by four. It can leave budget unused. The small reference corpus requires at least 85% of exact knapsack utility to catch material ranking losses while allowing for indivisible findings. This tolerance applies only to that fixture.
+
+The dedicated in-memory regression uses 100,000 services on two hosts, a 2,000-token budget, one warm-up and five timed samples. A separate traced run measures Python allocations. The paired benchmark uses a different distribution and temporary SQLite files.
+
+## Thresholds
+
+The M2 targets at 100,000 nodes are 2,000 input findings per second, less than 50 MB RSS growth, and p95 latency below 100 ms for query, 250 ms for diff and 1 second for snapshot. The CI workflow uploads a JSON report. It runs negative controls for low throughput, excess RSS, slow query, snapshot timeout and session leakage. Performance remains advisory pending calibration across runners. Use `--enforce` to require all thresholds locally. One million nodes remains exploratory.
+
+## Local verification on 2026-12-15
+
+The Wave 2 checkout based on 79a98af ran on Linux x86-64, an Intel Core i7-9750H, Python 3.12.12 and SQLite 3.50.4. The paired run used the command above with zero warm-ups and one sample per profile. All six size and profile combinations passed count, projected ID, integrity and isolation checks. The timings below are individual observations. They cannot establish a percentile or a CI threshold.
+
+| 100,000 graph nodes | Ingest findings/s | Ingest RSS change | Query | Diff | Snapshot | Timeline |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 2,111 | 11.4 MiB | 1.4 ms | 4,241 ms | 609 ms | 709 ms |
+| Constrained | 5,147 | 1.9 MiB | 1.6 ms | 4,853 ms | 648 ms | 727 ms |
+
+The baseline process high-water mark increased by 481 MiB across the entire workload, including the explicit full load. The constrained profile ran second in the same process. Its high-water change cannot establish an independent peak. Both diff measurements exceeded the 250 ms target. The diff still reconciles state and reads the entire graph. Track the remaining hot paths under #38 and #39.
+
+The separate in-memory snapshot test recorded 601, 610, 620, 634 and 770 ms in ascending order. Nearest-rank p95 was 770 ms. Peak Python allocation during the separate traced snapshot was 1.93 MiB. This result covers snapshot compilation only.

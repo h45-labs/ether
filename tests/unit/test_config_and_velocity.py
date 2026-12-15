@@ -203,7 +203,7 @@ def test_cli_ergonomic_ops_tree_session_use_and_config_init(tmp_path, capsys):
     from ether.cli.router import main
     from ether.graph.store import GraphStore
     from ether.schemas.network import NetworkHost, NetworkService
-    from ether.schemas.power import ActionRequest
+    from ether.schemas.power import ActionRequest, CallerIdentity
 
     db_path = str(tmp_path / "ops.db")
 
@@ -219,6 +219,7 @@ def test_cli_ergonomic_ops_tree_session_use_and_config_init(tmp_path, capsys):
             action_id="act-1",
         )
         req = ActionRequest(
+            caller=CallerIdentity.local_cli("fixture"),
             action_id=UUID("00000000-0000-0000-0000-000000000001"),
             session_id=UUID(sid),
             tool_name="nmap",

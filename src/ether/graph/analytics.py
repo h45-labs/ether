@@ -4,6 +4,8 @@ import json
 from collections import deque
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ether.schemas import vocabulary as vocab
+
 
 class GraphAnalyticsEngine:
     """In-memory directed graph intelligence engine for security operations.
@@ -124,7 +126,6 @@ class GraphAnalyticsEngine:
         - Compromised credentials (`credential.found`)
         - High / Critical vulnerabilities (`vulnerability.found`, `web.vulnerability`)
         - Database, management, or authentication services (`network.service`)
-        - Internal corporate hosts (`host_internal`)
         """
         critical_assets: List[Dict[str, Any]] = []
 
@@ -159,14 +160,14 @@ class GraphAnalyticsEngine:
                 continue
 
             # 2. Critical or High Vulnerabilities
-            if schema in ("vulnerability.found", "web.vulnerability"):
+            if schema in vocab.VULNERABILITIES:
                 severity = str(data.get("severity", "")).upper()
                 if severity in ("CRITICAL", "HIGH"):
                     critical_assets.append(node)
                     continue
 
             # 3. High-impact services (Databases, SSH, SMB, RDP)
-            if schema == "network.service":
+            if schema == vocab.SERVICE:
                 port = pik.get("port")
                 if port is not None:
                     try:
@@ -175,11 +176,6 @@ class GraphAnalyticsEngine:
                             continue
                     except (ValueError, TypeError):
                         pass
-
-            # 4. Internal / High-value hosts
-            if schema == "host_internal":
-                critical_assets.append(node)
-                continue
 
         return critical_assets
 
@@ -191,7 +187,7 @@ class GraphAnalyticsEngine:
         Returns a dictionary mapping critical asset node IDs to lists of paths.
         """
         if perimeter_types is None:
-            perimeter_types = {"dns.record", "web.endpoint", "network.host"}
+            perimeter_types = {"dns.record", vocab.ENDPOINT, vocab.HOST}
 
         critical_assets = self.identify_critical_assets()
         entrypoints = [
@@ -355,63 +351,45 @@ class GraphAnalyticsEngine:
         """
         results: Dict[str, Dict[str, Any]] = {}
 
-        # 1. Group services by host (via 'hosts' edges or pik/data host_ip)
-        services_by_host: Dict[str, List[str]] = {}
+        # Prefer stored edges. Index hosts once for older rows without relations.
+        services_by_host: Dict[str, Set[str]] = {}
+        hosts_by_service: Dict[str, Set[str]] = {}
+
+        def connect(host: str, service: str) -> None:
+            services_by_host.setdefault(host, set()).add(service)
+            hosts_by_service.setdefault(service, set()).add(host)
+
         for edge in self.edges:
-            if edge.get("relation_type") == "hosts":
-                src = edge.get("source_id")
-                tgt = edge.get("target_id")
-                if src and tgt:
-                    services_by_host.setdefault(src, []).append(tgt)
+            if edge.get("relation_type") in vocab.SERVICE_RELATIONS:
+                src, tgt = edge.get("source_id"), edge.get("target_id")
+                if (
+                    src
+                    and tgt
+                    and self.nodes_by_id.get(tgt, {}).get("schema_type") == vocab.SERVICE
+                ):
+                    connect(src, tgt)
 
-        # Fallback to host_ip attribute in node data if edges not present
+        def address(row: Dict[str, Any], key: str) -> Optional[str]:
+            for field in ("data", "pik"):
+                value = row.get(field, row.get(field + "_json"))
+                if isinstance(value, str):
+                    try:
+                        value = json.loads(value)
+                    except ValueError:
+                        continue
+                if isinstance(value, dict) and isinstance(value.get(key), str) and value[key]:
+                    return str(value[key])
+            return None
+
+        hosts_by_ip: Dict[str, Set[str]] = {}
         for node_id, node in self.nodes_by_id.items():
-            if node.get("schema_type") == "network.service":
-                data_raw = node.get("data") if "data" in node else node.get("data_json", "{}")
-                pik_raw = node.get("pik") if "pik" in node else node.get("pik_json", "{}")
-                try:
-                    data = json.loads(data_raw) if isinstance(data_raw, str) else (data_raw or {})
-                except Exception:
-                    data = {}
-                try:
-                    pik = json.loads(pik_raw) if isinstance(pik_raw, str) else (pik_raw or {})
-                except Exception:
-                    pik = {}
-
-                host_ip = data.get("host_ip") or pik.get("host_ip")
-                if host_ip:
-                    for h_id, h_node in self.nodes_by_id.items():
-                        if h_node.get("schema_type") == "network.host":
-                            h_data_raw = (
-                                h_node.get("data")
-                                if "data" in h_node
-                                else h_node.get("data_json", "{}")
-                            )
-                            h_pik_raw = (
-                                h_node.get("pik")
-                                if "pik" in h_node
-                                else h_node.get("pik_json", "{}")
-                            )
-                            try:
-                                h_data = (
-                                    json.loads(h_data_raw)
-                                    if isinstance(h_data_raw, str)
-                                    else (h_data_raw or {})
-                                )
-                            except Exception:
-                                h_data = {}
-                            try:
-                                h_pik = (
-                                    json.loads(h_pik_raw)
-                                    if isinstance(h_pik_raw, str)
-                                    else (h_pik_raw or {})
-                                )
-                            except Exception:
-                                h_pik = {}
-
-                            h_ip = h_data.get("ip") or h_pik.get("ip")
-                            if h_ip == host_ip and node_id not in services_by_host.get(h_id, []):
-                                services_by_host.setdefault(h_id, []).append(node_id)
+            if node.get("schema_type") == vocab.HOST and (ip := address(node, "ip")):
+                hosts_by_ip.setdefault(ip, set()).add(node_id)
+        for node_id, node in self.nodes_by_id.items():
+            if node.get("schema_type") == vocab.SERVICE and node_id not in hosts_by_service:
+                if ip := address(node, "host_ip"):
+                    for host in hosts_by_ip.get(ip, set()):
+                        connect(host, node_id)
 
         # 2. Evaluate each node
         for node_id, node in self.nodes_by_id.items():
@@ -428,19 +406,17 @@ class GraphAnalyticsEngine:
             base_confidence = 0.85
 
             # Factor A: Check for host-level open port sprawl (Honeypot / Port Reflector)
-            if schema_type == "network.host":
-                service_count = len(services_by_host.get(node_id, []))
+            if schema_type == vocab.HOST:
+                service_count = len(services_by_host.get(node_id, set()))
                 if service_count >= 100:
                     is_honeypot = True
                     indicators.append(f"excessive_open_ports:{service_count}")
                     base_confidence = 0.05 if service_count >= 500 else 0.20
 
-            elif schema_type == "network.service":
-                parent_hosts = [
-                    src for src, services in services_by_host.items() if node_id in services
-                ]
+            elif schema_type == vocab.SERVICE:
+                parent_hosts = hosts_by_service.get(node_id)
                 if parent_hosts:
-                    parent_svc_count = len(services_by_host[parent_hosts[0]])
+                    parent_svc_count = max(len(services_by_host[h]) for h in parent_hosts)
                     if parent_svc_count >= 100:
                         is_honeypot = True
                         indicators.append(f"parent_host_port_sprawl:{parent_svc_count}")

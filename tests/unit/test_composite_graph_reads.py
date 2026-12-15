@@ -5,11 +5,10 @@ import json
 import aiosqlite
 import pytest
 import pytest_asyncio
-from mcp.server.mcpserver.exceptions import ToolError
 
 from ether.graph.store import GraphStore
 from ether.graph.telemetry import GraphTelemetryCompiler
-from ether.mcp.security import _CURRENT_AUTH_CONTEXT, AuthContext, AuthError, OperationType
+from ether.mcp.security import _CURRENT_AUTH_CONTEXT, AuthContext, OperationType
 from ether.mcp.server import create_mcp_server
 from ether.schemas.network import NetworkHost, NetworkService
 
@@ -189,12 +188,12 @@ async def test_mcp_composite_reads_require_their_existing_scope(
     )
     token = _CURRENT_AUTH_CONTEXT.set(AuthContext("other-reader", frozenset({other_scope.value})))
     try:
-        with pytest.raises(ToolError) as denied:
-            await server.call_tool(tool_name, arguments)
-        cause = denied.value.__cause__
-        assert isinstance(cause, AuthError)
-        assert cause.status_code == 403
-        assert f"lacks required scope '{required_scope.value}'" in str(cause)
+        result = await server.call_tool(tool_name, arguments)
+        assert result.is_error
+        denial = json.loads(result.content[0].text)
+        assert denial["code"] == "SCOPE_BLOCKED"
+        assert denial["phase"] == "authorization"
+        assert "other-reader" not in result.content[0].text
     finally:
         _CURRENT_AUTH_CONTEXT.reset(token)
 

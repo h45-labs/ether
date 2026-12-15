@@ -19,3 +19,9 @@
 ## 4. Temporal State Decay & Invariant Identity Anchoring
 - **State Confidence Windows**: Nodes transition from `confirmed` to `flapping` or `stale` based on TTL windows.
 - **Cross-IP Identity Migration**: Ephemeral IP changes are resolved by anchoring Primary Identity Keys to invariant cryptographic fingerprints (`tls:<sha256>`, `ssh:<fingerprint>`, `favicon:<hash>`).
+
+## Projected reads and replay
+
+Use GraphStore.query_nodes for a bounded session page. It validates filter, projection and sort fields and appends ID ordering for ties. Use traverse_edges for depth-limited, cycle-aware reads. Service edges may be has_service or hosts_service. Count each target once. Retain historical hosts edges on read without rewriting stored evidence.
+
+Replay only into independent disposable storage. A missing session creation event marks historical input as incomplete. Compare canonical logical bytes and verify the original seal independently. Replay events can contain notes, so exported event payloads must apply the same redaction as the notes table. Keep vector DDL separate from the mandatory tables so exact reads work without the optional extension.

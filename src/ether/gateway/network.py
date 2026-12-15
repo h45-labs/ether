@@ -1,10 +1,15 @@
 """Network interface and local host (LHOST) discovery utilities for Ether."""
 
+import logging
 import socket
 import subprocess
 import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
+
+from ether.core.executor import sanitize_subprocess_env
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["get_lhost_info", "clear_lhost_cache"]
 
@@ -47,6 +52,7 @@ def get_lhost_info(ttl: float = 10.0, force_refresh: bool = False) -> Tuple[str,
     try:
         res = subprocess.run(
             ["ip", "-brief", "-4", "addr", "show"],
+            env=sanitize_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=1.0,
@@ -77,20 +83,19 @@ def get_lhost_info(ttl: float = 10.0, force_refresh: bool = False) -> Tuple[str,
                 ip, iface = regular_candidates[0]
                 _lhost_cache = _LhostCacheEntry(now, ip, iface)
                 return (ip, iface)
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        logger.debug("Interface listing unavailable")
 
     # 2. Socket routing query fallback (determines default route egress IP)
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.2)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.2)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
         _lhost_cache = _LhostCacheEntry(now, ip, "default")
         return (ip, "default")
-    except Exception:
-        pass
+    except OSError:
+        logger.debug("Default route unavailable")
 
     # 3. Ultimate loopback fallback
     fallback = ("127.0.0.1", "lo")

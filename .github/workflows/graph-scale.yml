@@ -1,0 +1,76 @@
+name: Graph Scale & Low-Resource Benchmark
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ["main", "dev"]
+    paths:
+      - "scripts/bench_graph_scale.py"
+      - "src/ether/graph/**"
+      - "tests/benchmarks/test_graph_scale.py"
+      - ".github/workflows/graph-scale.yml"
+  pull_request:
+    branches: ["main", "dev"]
+    paths:
+      - "scripts/bench_graph_scale.py"
+      - "src/ether/graph/**"
+      - "tests/benchmarks/test_graph_scale.py"
+      - ".github/workflows/graph-scale.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  graph-scale:
+    name: Graph Scale (1k/10k/100k, Advisory)
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "latest"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify Lockfile Integrity
+        run: uv lock --check
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Run Graph Scale & Low-Resource Tests
+        run: uv run pytest -q tests/benchmarks/test_graph_scale.py --no-cov
+
+      - name: Verify Threshold Negative Controls
+        run: PYTHONPATH=src uv run python scripts/bench_graph_scale.py --negative-control
+
+      - name: Run Advisory 1k/10k/100k Paired Scale Benchmark
+        run: |
+          PYTHONPATH=src uv run python scripts/bench_graph_scale.py \
+            --sizes 1000,10000,100000 \
+            --seed 42 \
+            --budget 2000 \
+            --warmup 1 \
+            --samples 3 \
+            --profile paired \
+            --storage tempfile \
+            --snapshot-timeout 30 \
+            --json \
+            --output "${{ runner.temp }}/graph-scale-report.json"
+
+      - name: Upload Scale Benchmark Artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: graph-scale-report
+          path: ${{ runner.temp }}/graph-scale-report.json
+          if-no-files-found: error

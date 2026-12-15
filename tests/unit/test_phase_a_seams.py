@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import patch
 
 import pytest
@@ -97,8 +98,9 @@ async def test_mcp_static_admin_ceiling_and_handler_rbac():
             assert res is not None
 
             # manage_session(action="create") requires SESSION_MUTATE
-            with pytest.raises(Exception, match="Error executing tool manage_session"):
-                await server.call_tool("manage_session", {"action": "create", "name": "test"})
+            denied = await server.call_tool("manage_session", {"action": "create", "name": "test"})
+            assert denied.is_error
+            assert json.loads(denied.content[0].text)["code"] == "SCOPE_BLOCKED"
         finally:
             _CURRENT_AUTH_CONTEXT.reset(token)
 
@@ -109,8 +111,9 @@ async def test_mcp_static_admin_ceiling_and_handler_rbac():
         )
         token2 = _CURRENT_AUTH_CONTEXT.set(telemetry_only)
         try:
-            with pytest.raises(Exception, match="Error executing tool search_tools"):
-                await server.call_tool("search_tools", {"query": "nmap"})
+            denied = await server.call_tool("search_tools", {"query": "nmap"})
+            assert denied.is_error
+            assert json.loads(denied.content[0].text)["code"] == "SCOPE_BLOCKED"
         finally:
             _CURRENT_AUTH_CONTEXT.reset(token2)
     finally:

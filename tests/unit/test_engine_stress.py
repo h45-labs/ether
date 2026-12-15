@@ -15,7 +15,7 @@ from ether.registry.adapter import ToolAdapter
 from ether.registry.registry import ToolRegistry
 from ether.schemas.base import BaseFinding
 from ether.schemas.network import NetworkHost
-from ether.schemas.power import ActionRequest, ActionSource, JobStatusEnum
+from ether.schemas.power import ActionRequest, ActionSource, CallerIdentity, JobStatusEnum
 
 pytestmark = [pytest.mark.fast, pytest.mark.asyncio]
 
@@ -99,6 +99,7 @@ async def test_high_volume_stream_bounding_and_concurrency():
         # Dispatch 5 jobs concurrently
         for i in range(num_jobs):
             action = ActionRequest(
+                caller=CallerIdentity.local_cli("fixture"),
                 action_id=uuid4(),
                 session_id=UUID(sess_id),
                 tool_name="nmap",
@@ -157,6 +158,7 @@ async def test_live_subscriber_backpressure_and_interleaving():
         )
 
         action = ActionRequest(
+            caller=CallerIdentity.local_cli("fixture"),
             action_id=uuid4(),
             session_id=UUID(sess_id),
             tool_name="whois",

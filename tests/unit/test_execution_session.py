@@ -9,12 +9,12 @@ from ether.core.session import (
     ExecutionCompleted,
     ExecutionSession,
 )
-from ether.gateway.gate import ActionGateway
+from ether.gateway.gate import ActionGateway, ActionValidationError, GatePolicy
 from ether.graph.store import GraphStore
 from ether.registry.adapter import ToolAdapter
 from ether.registry.registry import ToolRegistry
 from ether.schemas.base import BaseFinding
-from ether.schemas.power import ActionRequest, ActionSource, JobStatusEnum
+from ether.schemas.power import ActionRequest, ActionSource, CallerIdentity, JobStatusEnum
 
 
 class FakeInMemoryRunner:
@@ -105,6 +105,7 @@ async def test_execution_session_dispatch_and_events():
     )
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="nmap",
@@ -171,6 +172,7 @@ async def test_execution_session_typed_subscription():
     )
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="whois",
@@ -212,6 +214,7 @@ async def test_execution_session_kill_job():
     )
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="nmap",
@@ -273,6 +276,7 @@ async def test_execution_session_cancel_coroutine():
     )
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="slow_tool",
@@ -322,6 +326,7 @@ async def test_privileged_action_cached_credentials_no_suspend():
     suspend_ctx = RecordingSuspendContext()
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="sudo",
@@ -378,6 +383,7 @@ async def test_privileged_action_prompt_and_resume_stream():
     suspend_ctx = RecordingSuspendContext()
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="sudo",
@@ -444,6 +450,7 @@ async def test_privileged_action_auth_failure():
     suspend_ctx = RecordingSuspendContext()
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="sudo",
@@ -502,6 +509,7 @@ async def test_privileged_action_deduplicates_sudo_flags():
     )
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="sudo",
@@ -543,6 +551,7 @@ async def test_privileged_action_missing_sudo_binary():
     )
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="sudo",
@@ -654,6 +663,7 @@ async def test_execution_session_normalizes_flags_param_before_validation():
     session = ExecutionSession.create(store, gateway=gateway, registry=registry)
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="inspect_tool",
@@ -668,6 +678,25 @@ async def test_execution_session_normalizes_flags_param_before_validation():
 
     assert validated_flags == [["-sV", "10.10.10.5"]]
     assert seen_params["flags"] == ["-sV", "10.10.10.5"]
+    assert action.params["flags"] == ["-sV", "$TARGET"]
+    vector = ("", "a b", "重复", "a b", "--", "trailing ")
+    protected = action.model_copy(
+        update={"action_id": uuid4(), "authorized_args": vector, "params": {"flags": list(vector)}}
+    )
+    with pytest.raises(ActionValidationError):
+        await session.dispatch(protected)
+    assert seen_params["flags"] == ["-sV", "10.10.10.5"]
+    gateway = RecordingGateway(registry, store, policy=GatePolicy.UNRESTRICTED)
+    session = ExecutionSession.create(store, gateway=gateway, registry=registry)
+    task_id = await session.dispatch(protected)
+    pending = session.get_running_task(task_id)
+    if pending:
+        await pending
+    assert validated_flags[-1] == seen_params["flags"] == list(vector)
+    altered = protected.model_copy(update={"params": {"flags": ["different"]}})
+    with pytest.raises(PermissionError, match="changed after authorization"):
+        await session.dispatch(altered)
+
     await store.close()
 
 
@@ -716,6 +745,7 @@ async def test_execution_session_single_spool_deque_and_audit_record(tmp_path):
         return orig_init(self_spool, *args, **kwargs)
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         action_id=uuid4(),
         session_id=UUID(sess_id),
         tool_name="emit_tool",
@@ -779,6 +809,7 @@ async def test_execution_session_retries_and_reports_persistence_failures(
             data_dir=str(tmp_path),
         )
         action = ActionRequest(
+            caller=CallerIdentity.local_cli("fixture"),
             session_id=UUID(session_id),
             tool_name="nmap",
             params={"flags": "-p 80 10.0.0.1"},

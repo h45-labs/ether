@@ -77,8 +77,8 @@ def get_tool_target_guidance(tool_name: str) -> str:
             if tool_meta:
                 description = getattr(tool_meta, "description", "")
                 theory = getattr(tool_meta, "theory", "")
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError):
+        reg = None
 
     # Determine capabilities & target profile dynamically using the loaded registry
     verifier = PreflightVerifier(registry=reg)
@@ -427,20 +427,21 @@ class PreflightVerifier:
         if is_coroutine or tool_name in ("dnspython", "http_probe"):
             if adapter and hasattr(adapter, "validate_install"):
                 try:
-                    if not adapter.validate_install():
-                        report.issues.append(
-                            PreflightIssue(
-                                category="binary",
-                                severity="error",
-                                title=f"Tool dependency for '{tool_name}' is not installed",
-                                description=f"Required Python libraries for '{tool_name}' are not importable.",
-                                remediation_hint=INSTALLATION_HINTS.get(
-                                    tool_name, f"pip install {tool_name}"
-                                ),
-                            )
+                    installed = bool(adapter.validate_install())
+                except (ImportError, OSError, RuntimeError, ValueError):
+                    installed = False
+                if not installed:
+                    report.issues.append(
+                        PreflightIssue(
+                            category="binary",
+                            severity="error",
+                            title=f"Tool dependency for '{tool_name}' is unavailable",
+                            description="Required Python libraries could not be verified.",
+                            remediation_hint=INSTALLATION_HINTS.get(
+                                tool_name, "Verify installation."
+                            ),
                         )
-                except Exception:
-                    pass
+                    )
             return
 
         is_installed = False
@@ -453,7 +454,7 @@ class PreflightVerifier:
         if adapter and hasattr(adapter, "validate_install"):
             try:
                 is_installed = bool(adapter.validate_install())
-            except Exception:
+            except (ImportError, OSError, RuntimeError, ValueError):
                 is_installed = False
         else:
             is_installed = bool(shutil.which(binary_name))

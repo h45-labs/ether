@@ -4,8 +4,9 @@ import asyncio
 import ipaddress
 import json
 import re
+from collections import deque
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from ether.common.exceptions import EtherError
 from ether.gateway.network import get_lhost_info
@@ -19,13 +20,27 @@ from ether.graph.store import GraphStore
 from ether.registry.assets import DEFAULT_WORDLIST_NAME, resolve_wordlist
 from ether.registry.registry import ToolRegistry
 from ether.schemas.base import BaseFinding
-from ether.schemas.power import ActionRequest, ActionSource
+from ether.schemas.power import (
+    ALL_CAPABILITIES,
+    DEFAULT_RESTRICTED_CAPABILITIES,
+    ActionRequest,
+    ActionSource,
+    AuthorizationAuditRecord,
+    CallerIdentity,
+    Capability,
+    GateMode,
+    ImmutableExecutionRequest,
+    InterfaceType,
+    IsolationStatus,
+    PermissionGrant,
+    PrincipalType,
+)
 
 
 def _resolve_lhost() -> Tuple[Optional[str], Optional[str]]:
     try:
         return get_lhost_info()
-    except Exception:
+    except OSError:
         return None, None
 
 
@@ -122,12 +137,68 @@ class ActionValidationError(EtherError):
     pass
 
 
+_AUDIT_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
+    ("bearer_token", re.compile(r"(?i)\bbearer\s+[^\s,;]+"), "Bearer [REDACTED]"),
+    ("hmac_token", re.compile(r"\bv1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"), "v1.[REDACTED]"),
+    ("ether_env", re.compile(r"\bETHER_[A-Z0-9_]+=[^\s]+"), "ETHER_VAR=[REDACTED]"),
+    (
+        "sensitive_flag",
+        re.compile(r"(?i)(--?(?:password|passwd|token|secret|api[-_]?key|auth))(?:=|\s+)([^\s]+)"),
+        r"\1=[REDACTED]",
+    ),
+    (
+        "auth_header",
+        re.compile(r"(?i)(authorization\s*:\s*)([^\r\n,;]+)"),
+        r"\1[REDACTED]",
+    ),
+)
+
+_MCP_SCOPE_TO_CAPABILITIES: Dict[str, frozenset[Capability]] = {
+    "telemetry:read": frozenset({Capability.DISCOVERY, Capability.READ}),
+    "graph:query": frozenset({Capability.DISCOVERY, Capability.READ}),
+    "tool:execute": frozenset({Capability.EXECUTE, Capability.EVIDENCE_ADD}),
+    "session:mutate": frozenset({Capability.SEAL, Capability.EXPORT, Capability.EVIDENCE_ADD}),
+}
+
+
+def redact_audit_text(text: str) -> Tuple[str, Tuple[str, ...]]:
+    """Redact credentials, tokens, and sensitive flag values from audit text."""
+    if not text:
+        return "", ()
+    redacted_categories: List[str] = []
+    result = text
+    for category, pattern, replacement in _AUDIT_SECRET_PATTERNS:
+        new_result, count = pattern.subn(replacement, result)
+        if count > 0:
+            redacted_categories.append(category)
+            result = new_result
+    return result, tuple(redacted_categories)
+
+
+def validate_argument_vector(args: Sequence[Any]) -> Tuple[str, ...]:
+    """Validate an argument sequence while preserving exact element boundaries."""
+    validated: List[str] = []
+    for idx, item in enumerate(args):
+        if not isinstance(item, str):
+            raise ActionValidationError(
+                f"Argument at index {idx} must be a string, got {type(item).__name__}."
+            )
+        if "\x00" in item or "\r" in item or "\n" in item:
+            raise ActionValidationError(
+                f"Argument at index {idx} contains disallowed control characters (NUL/CR/LF)."
+            )
+        validated.append(item)
+    return tuple(validated)
+
+
 class ActionGateway:
     """The validation and policy layer for Power Mode.
 
     Ensures that any ActionRequest is legitimate, targets valid entities,
     and respects the tool's input contract before execution.
     """
+
+    POLICY_VERSION = "m1.5-v1"
 
     def __init__(
         self,
@@ -137,11 +208,21 @@ class ActionGateway:
         policy: GatePolicy = GatePolicy.SAFE,
         scope: Optional[EngagementScope] = None,
         settings: Optional[Any] = None,
+        gate_mode: Optional[GateMode] = None,
+        deployment_grant: Optional[PermissionGrant] = None,
+        policy_version: str = POLICY_VERSION,
     ):
         self.registry = registry
         self.store = store
         self.settings = settings
         self.policy = policy
+        self.gate_mode = gate_mode or (
+            GateMode.OPERATOR if policy == GatePolicy.UNRESTRICTED else GateMode.RESTRICTED
+        )
+        self.isolation_verified = False
+        self.policy_version = policy_version
+        self._explicit_deployment_grant = deployment_grant
+        self._audit_log: Deque[AuthorizationAuditRecord] = deque(maxlen=1000)
         if scope is not None:
             self.scope = scope
         elif settings is not None:
@@ -159,6 +240,131 @@ class ActionGateway:
         )
         if effective_cidrs:
             self.set_allowed_cidrs(effective_cidrs)
+
+    def get_isolation_status(self) -> IsolationStatus:
+        """Report validation mode, supervision state, and isolation verification independently."""
+        return IsolationStatus(
+            validation_mode=self.gate_mode,
+            supervision_active=True,
+            isolation_verified=self.isolation_verified,
+            isolation_reason="verified" if self.isolation_verified else "unverified",
+        )
+
+    def get_audit_records(self) -> List[AuthorizationAuditRecord]:
+        """Return recorded authorization decisions (oldest to newest)."""
+        return list(self._audit_log)
+
+    def _record_audit(
+        self,
+        *,
+        caller: CallerIdentity,
+        operation: Capability,
+        allowed: bool,
+        reason: str,
+        validation_passed: bool,
+        tool_name: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> AuthorizationAuditRecord:
+        safe_reason, redacted_fields = redact_audit_text(reason)
+        record = AuthorizationAuditRecord(
+            correlation_id=caller.correlation_id,
+            principal_id=caller.principal_id,
+            principal_type=caller.principal_type,
+            interface=caller.interface,
+            trust_source=caller.trust_source,
+            delegator_id=caller.delegation.delegator_id if caller.delegation else None,
+            operation=operation,
+            tool_name=tool_name
+            if tool_name and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tool_name)
+            else None,
+            session_id=session_id,
+            policy_version=self.policy_version,
+            gate_mode=self.gate_mode,
+            allowed=allowed,
+            reason=safe_reason if allowed else "authorization denied",
+            validation_passed=validation_passed,
+            supervision_active=True,
+            isolation_verified=self.isolation_verified,
+            redacted_fields=redacted_fields,
+        )
+        self._audit_log.append(record)
+        return record
+
+    def _deployment_grant(self) -> PermissionGrant:
+        base_ops = (
+            ALL_CAPABILITIES
+            if self.policy == GatePolicy.UNRESTRICTED
+            else DEFAULT_RESTRICTED_CAPABILITIES | {Capability.SHELL}
+        )
+        base = PermissionGrant(
+            operations=base_ops,
+            allowed_cidrs=tuple(self.scope.allowed_cidrs) if self.policy == GatePolicy.SAFE else (),
+            allow_shell=True,
+            allow_unrestricted_mode=self.policy == GatePolicy.UNRESTRICTED,
+        )
+        if self._explicit_deployment_grant is not None:
+            return base.intersect(self._explicit_deployment_grant)
+        return base
+
+    @staticmethod
+    def derive_caller_grant(caller: CallerIdentity) -> PermissionGrant:
+        """Derive a caller's permission ceiling from verified identity attributes only."""
+        if not caller.is_verified:
+            return PermissionGrant(
+                operations=frozenset(),
+                allow_shell=False,
+                allow_unrestricted_mode=False,
+            )
+
+        if caller.is_human_direct and not caller.is_remote:
+            base_ops = DEFAULT_RESTRICTED_CAPABILITIES | {Capability.ADMIN, Capability.SHELL}
+            allow_shell = True
+            allow_unrestricted = True
+        else:
+            base_ops = DEFAULT_RESTRICTED_CAPABILITIES
+            allow_shell = False
+            allow_unrestricted = False
+
+        if caller.scopes or caller.is_remote:
+            scoped_ops: set[Capability] = set()
+            for scope_str in caller.scopes:
+                if scope_str == "*":
+                    scoped_ops.update(DEFAULT_RESTRICTED_CAPABILITIES | {Capability.ADMIN})
+                elif scope_str in _MCP_SCOPE_TO_CAPABILITIES:
+                    scoped_ops.update(_MCP_SCOPE_TO_CAPABILITIES[scope_str])
+            effective_ops = base_ops & frozenset(scoped_ops)
+        else:
+            effective_ops = base_ops
+
+        return PermissionGrant(
+            operations=effective_ops,
+            allow_shell=allow_shell and (Capability.SHELL in effective_ops),
+            allow_unrestricted_mode=allow_unrestricted,
+        )
+
+    def derive_effective_grant(
+        self,
+        caller: CallerIdentity,
+        *,
+        session_id: Optional[str] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
+    ) -> PermissionGrant:
+        """Compute the non-widening intersection of deployment, caller, session, and request grants."""
+        effective = self._deployment_grant().intersect(self.derive_caller_grant(caller))
+        if session_grant is not None:
+            effective = effective.intersect(session_grant)
+        if request_grant is not None:
+            effective = effective.intersect(request_grant)
+        if session_id and effective.allowed_sessions is not None:
+            if session_id not in effective.allowed_sessions:
+                return PermissionGrant(
+                    operations=frozenset(),
+                    allowed_sessions=effective.allowed_sessions,
+                    allow_shell=False,
+                    allow_unrestricted_mode=False,
+                )
+        return effective
 
     def preflight_verify(
         self,
@@ -346,8 +552,10 @@ class ActionGateway:
                 resolved["LHOST"] = ip
             if iface:
                 resolved["IFACE"] = iface
-        except Exception:
-            pass
+        except OSError:
+            # An unavailable optional resolver supplies no substitution.
+            resolved.pop("LHOST", None)
+            resolved.pop("IFACE", None)
 
         resolved["WORDLIST"] = str(resolve_wordlist(DEFAULT_WORDLIST_NAME))
         return resolved
@@ -361,28 +569,215 @@ class ActionGateway:
                 text = text.replace(placeholder, str(val))
         return text
 
+    async def authorize_request(
+        self,
+        request: ImmutableExecutionRequest,
+        *,
+        session_grant: Optional[PermissionGrant] = None,
+        target_finding: Optional[BaseFinding] = None,
+    ) -> Tuple[PermissionGrant, AuthorizationAuditRecord]:
+        """Authorize an ImmutableExecutionRequest and return the effective grant and audit record."""
+        if (
+            request.constraints.requested_gate_mode == GateMode.ISOLATED
+            and not self.isolation_verified
+        ):
+            err_msg = "Isolated execution mode is unavailable until independently verified."
+            self._record_audit(
+                caller=request.caller,
+                operation=request.operation,
+                allowed=False,
+                reason=err_msg,
+                validation_passed=False,
+                tool_name=request.tool_name,
+                session_id=str(request.session_id),
+            )
+            raise ActionValidationError(err_msg)
+
+        effective_grant = self.derive_effective_grant(
+            request.caller,
+            session_id=str(request.session_id),
+            session_grant=session_grant,
+            request_grant=request.constraints.requested_grant,
+        )
+
+        if (
+            request.constraints.requested_gate_mode == GateMode.OPERATOR
+            and not effective_grant.allow_unrestricted_mode
+        ):
+            err_msg = "Operator mode requested without authorized local operator grant."
+            self._record_audit(
+                caller=request.caller,
+                operation=request.operation,
+                allowed=False,
+                reason=err_msg,
+                validation_passed=False,
+                tool_name=request.tool_name,
+                session_id=str(request.session_id),
+            )
+            raise ActionValidationError(err_msg)
+
+        try:
+            validated_args = validate_argument_vector(request.args)
+        except ActionValidationError as exc:
+            self._record_audit(
+                caller=request.caller,
+                operation=request.operation,
+                allowed=False,
+                reason=str(exc),
+                validation_passed=False,
+                tool_name=request.tool_name,
+                session_id=str(request.session_id),
+            )
+            raise
+
+        params: Dict[str, Any] = {"flags": list(validated_args)}
+        if request.target:
+            params["target"] = request.target
+
+        action = ActionRequest(
+            action_id=request.request_id,
+            session_id=request.session_id,
+            tool_name=request.tool_name,
+            target_entity_id=request.target_entity_id,
+            params=params,
+            triggered_by=(
+                ActionSource.USER if request.caller.is_human_direct else ActionSource.AGENT
+            ),
+            is_explicit_shell=request.constraints.allow_shell,
+            timeout_seconds=request.constraints.timeout_seconds,
+            caller=request.caller,
+            authorized_args=validated_args,
+            correlation_id=request.caller.correlation_id,
+            operation=request.operation,
+            requested_grant=request.constraints.requested_grant,
+            output_preference=request.output_preference,
+        )
+        await self.validate_action(
+            action, target_finding=target_finding, session_grant=session_grant
+        )
+        return effective_grant, self._audit_log[-1]
+
     async def validate_action(
-        self, action: ActionRequest, *, target_finding: Optional[BaseFinding] = None
+        self,
+        action: ActionRequest,
+        *,
+        target_finding: Optional[BaseFinding] = None,
+        session_grant: Optional[PermissionGrant] = None,
     ) -> bool:
-        """Validate an action request against registry and store state.
+        """Validate an action request against caller trust, policy ceilings, registry, and store state.
 
         Raises:
             ActionValidationError: If validation fails.
         """
+        audit_caller = action.caller or CallerIdentity.unverified(
+            principal_id="missing-caller",
+            interface=InterfaceType.INTERNAL,
+            principal_type=(
+                PrincipalType.HUMAN
+                if action.triggered_by == ActionSource.USER
+                else PrincipalType.AGENT
+            ),
+            correlation_id=action.correlation_id,
+        )
+
+        def _fail(msg: str) -> ActionValidationError:
+            self._record_audit(
+                caller=audit_caller,
+                operation=action.operation,
+                allowed=False,
+                reason=msg,
+                validation_passed=False,
+                tool_name=action.tool_name,
+                session_id=str(action.session_id),
+            )
+            return ActionValidationError(msg)
+
+        if self.gate_mode == GateMode.ISOLATED and not self.isolation_verified:
+            raise _fail("Isolated execution mode is unavailable until independently verified.")
+
+        if action.caller is None:
+            raise _fail("Missing verified caller identity.")
+        if action.operation != Capability.EXECUTE:
+            raise _fail("Execution requires the execute operation.")
+        if not action.caller.is_verified:
+            if action.caller.is_remote:
+                raise _fail("Unauthenticated or local-trust remote request rejected.")
+            raise _fail("Unverified or unauthenticated caller identity.")
+        effective_grant = self.derive_effective_grant(
+            action.caller,
+            session_id=str(action.session_id),
+            session_grant=session_grant,
+            request_grant=action.requested_grant,
+        )
+        if (
+            self.policy == GatePolicy.UNRESTRICTED or self.gate_mode == GateMode.OPERATOR
+        ) and not effective_grant.allow_unrestricted_mode:
+            raise _fail(
+                f"Caller '{action.caller.principal_id}' is not authorized for operator/unrestricted mode."
+            )
+        if action.operation not in effective_grant.operations:
+            raise _fail(
+                f"Caller '{action.caller.principal_id}' lacks capability '{action.operation.value}'."
+            )
+        if (
+            effective_grant.allowed_tools is not None
+            and action.tool_name not in effective_grant.allowed_tools
+        ):
+            raise _fail(f"Tool '{action.tool_name}' is outside caller's authorized tool ceiling.")
+        if (
+            effective_grant.allowed_sessions is not None
+            and str(action.session_id) not in effective_grant.allowed_sessions
+        ):
+            raise _fail(
+                f"Session '{action.session_id}' is outside caller's authorized session ceiling."
+            )
+        if effective_grant.max_timeout_seconds is not None and (
+            action.timeout_seconds is None
+            or action.timeout_seconds > effective_grant.max_timeout_seconds
+        ):
+            raise _fail(
+                f"Requested timeout {action.timeout_seconds}s exceeds ceiling {effective_grant.max_timeout_seconds}s."
+            )
         # 1. Normalize flags and enforce metacharacter + destination/scope checks
         flags_val = action.params.get("flags", "") if action.params else ""
-        if isinstance(flags_val, list):
-            flags_str = " ".join(str(f) for f in flags_val)
+        flags_seq: Optional[Tuple[str, ...]] = None
+        if action.authorized_args is not None:
+            if (
+                not isinstance(flags_val, (list, tuple))
+                or tuple(flags_val) != action.authorized_args
+            ):
+                raise _fail("Arguments changed after authorization.")
+            try:
+                flags_seq = validate_argument_vector(action.authorized_args)
+            except ActionValidationError as arg_err:
+                raise _fail(str(arg_err)) from arg_err
+            flags_str = " ".join(flags_seq)
+        elif isinstance(flags_val, (list, tuple)):
+            try:
+                flags_seq = validate_argument_vector(flags_val)
+            except ActionValidationError as arg_err:
+                raise _fail(str(arg_err)) from arg_err
+            flags_str = " ".join(flags_seq)
         else:
             flags_str = str(flags_val) if flags_val is not None else ""
-        if flags_str:
+
+        if flags_seq is not None and flags_seq:
+            from ether.gateway.flags import FlagFirewall, FlagFirewallError
+
+            firewall = FlagFirewall(registry=self.registry)
+            try:
+                firewall.validate_arguments(action.tool_name, list(flags_seq), self.policy)
+            except FlagFirewallError as fw_err:
+                raise _fail(str(fw_err)) from fw_err
+        elif flags_str:
             from ether.gateway.flags import FlagFirewall, FlagFirewallError
 
             firewall = FlagFirewall(registry=self.registry)
             try:
                 firewall.validate_arguments(action.tool_name, flags_str, self.policy)
             except FlagFirewallError as fw_err:
-                raise ActionValidationError(str(fw_err)) from fw_err
+                raise _fail(str(fw_err)) from fw_err
+
         if self.policy != GatePolicy.UNRESTRICTED:
             allow_loopback = (
                 getattr(self.scope, "allow_loopback", False)
@@ -392,11 +787,11 @@ class ActionGateway:
             if is_blocked_destination(
                 flags_str, allow_loopback=allow_loopback
             ) or is_blocked_destination(action.tool_name, allow_loopback=allow_loopback):
-                raise ActionValidationError(
+                raise _fail(
                     "Access to cloud metadata endpoints is strictly prohibited (or unauthorized loopback destination)."
                 )
             if self._allowed_cidrs and not self.validate_target_scope(flags_str):
-                raise ActionValidationError(
+                raise _fail(
                     "Target in command arguments violates authorized engagement CIDR scope."
                 )
             # Async DNS resolution check for hostname/URL tokens in flags under SAFE policy
@@ -415,7 +810,7 @@ class ActionGateway:
                             tok, scope=self.scope, policy_is_unrestricted=False
                         )
                         if not verdict.allowed:
-                            raise ActionValidationError(
+                            raise _fail(
                                 f"Destination '{tok}' blocked by scope/DNS policy ({verdict.reason})."
                             )
 
@@ -423,17 +818,29 @@ class ActionGateway:
         tool_data = self.registry.get_tool(action.tool_name)
 
         # 3. Policy: Handle Shell Commands
+        if action.is_explicit_shell:
+            if not (
+                action.caller.is_human_direct
+                and effective_grant.allow_shell
+                and Capability.SHELL in effective_grant.operations
+            ):
+                raise _fail("Explicit shell execution is not authorized for this caller.")
+            if (
+                effective_grant.allowed_paths is not None
+                or effective_grant.allowed_destinations is not None
+            ):
+                raise _fail("Shell cannot enforce request file or destination ceilings.")
+            self._record_audit(
+                caller=action.caller,
+                operation=Capability.SHELL,
+                allowed=True,
+                reason="authorized local shell",
+                validation_passed=True,
+                session_id=str(action.session_id),
+            )
+            return True
         if not tool_data:
-            # Only allow arbitrary shell commands if explicitly requested (!) and by a user
-            if action.is_explicit_shell and action.triggered_by == ActionSource.USER:
-                return True
-
-            # If not explicit or not user, reject
-            reason = "is not a registered tool"
-            if not action.is_explicit_shell:
-                reason += " and no explicit shell prefix ('!') was provided"
-
-            raise ActionValidationError(f"Action '{action.tool_name}' {reason}.")
+            raise _fail(f"Action '{action.tool_name}' is not a registered tool.")
 
         # 4. Standard Validation for Registered Tools
         manifest = tool_data["manifest"]
@@ -444,11 +851,11 @@ class ActionGateway:
             target_schema = target_finding.schema_type
             target = self._target_from_pik(target_finding.pik)
             if not target:
-                raise ActionValidationError("Pipeline target has no usable destination.")
+                raise _fail("Pipeline target has no usable destination.")
         elif action.target_entity_id and self.store:
             node = await self.store.get_node(str(action.session_id), action.target_entity_id)
             if not node:
-                raise ActionValidationError(
+                raise _fail(
                     f"Target entity '{action.target_entity_id}' not found in session '{action.session_id}'."
                 )
 
@@ -456,18 +863,41 @@ class ActionGateway:
             pik_str = node.get("pik_json", "")
             if self.policy == GatePolicy.SAFE:
                 if is_blocked_destination(pik_str, allow_loopback=self.scope.allow_loopback):
-                    raise ActionValidationError(
-                        "Target entity points to a prohibited cloud metadata endpoint."
-                    )
+                    raise _fail("Target entity points to a prohibited cloud metadata endpoint.")
                 if self._allowed_cidrs and not self.validate_target_scope(pik_str):
-                    raise ActionValidationError(
-                        "Target entity IP violates authorized engagement CIDR scope."
-                    )
+                    raise _fail("Target entity IP violates authorized engagement CIDR scope.")
             target = self._target_from_pik(node.get("pik") or json.loads(pik_str or "{}"))
-        elif not action.target_entity_id and action.triggered_by != ActionSource.USER:
-            raise ActionValidationError(
-                f"Tool '{action.tool_name}' requires a selected target entity."
-            )
+        elif action.params and (action.params.get("target") or action.params.get("url")):
+            target = str(action.params.get("target") or action.params.get("url"))
+        elif not action.target_entity_id and (
+            action.caller.is_human_direct
+            if action.caller is not None
+            else action.triggered_by == ActionSource.USER
+        ):
+            pass
+        elif not action.target_entity_id:
+            raise _fail(f"Tool '{action.tool_name}' requires a selected target entity.")
+
+        if effective_grant is not None:
+            if effective_grant.allowed_paths is not None:
+                raise _fail("This runner cannot enforce a file access ceiling.")
+            for value in (target, action.params.get("target"), action.params.get("url")):
+                if not value:
+                    continue
+                if (
+                    effective_grant.allowed_destinations is not None
+                    and value not in effective_grant.allowed_destinations
+                ):
+                    raise _fail("Destination outside permission ceiling.")
+                if effective_grant.allowed_cidrs:
+                    verdict = await ScopeValidator.check_destination(
+                        str(value),
+                        scope=EngagementScope(allowed_cidrs=list(effective_grant.allowed_cidrs)),
+                    )
+                    if not verdict.allowed:
+                        raise _fail(
+                            f"Destination outside permission CIDR ceiling ({verdict.reason})."
+                        )
 
         if self.policy == GatePolicy.SAFE:
             destinations = dict.fromkeys(
@@ -478,15 +908,24 @@ class ActionGateway:
             for destination in destinations:
                 verdict = await ScopeValidator.check_destination(destination, scope=self.scope)
                 if not verdict.allowed:
-                    raise ActionValidationError(
+                    raise _fail(
                         f"Destination '{destination}' blocked by scope/DNS policy ({verdict.reason})."
                     )
 
         accepted_inputs = manifest.input.get("accepts", []) if manifest else []
         if target_schema and accepted_inputs and target_schema not in accepted_inputs:
-            raise ActionValidationError(
+            raise _fail(
                 f"Tool '{action.tool_name}' does not accept input type '{target_schema}'. "
                 f"Accepted types: {', '.join(accepted_inputs)}"
             )
 
+        self._record_audit(
+            caller=audit_caller,
+            operation=action.operation,
+            allowed=True,
+            reason="authorized",
+            validation_passed=True,
+            tool_name=action.tool_name,
+            session_id=str(action.session_id),
+        )
         return True

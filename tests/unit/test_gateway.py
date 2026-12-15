@@ -7,7 +7,7 @@ from ether.gateway.gate import ActionGateway, ActionValidationError, GatePolicy
 from ether.graph.store import GraphStore
 from ether.schemas.dns import DnsRecord
 from ether.schemas.network import NetworkHost
-from ether.schemas.power import ActionRequest, ActionSource
+from ether.schemas.power import ActionRequest, ActionSource, CallerIdentity
 
 
 def get_mock_registry():
@@ -42,6 +42,7 @@ async def test_gateway_user_explicit_shell():
 
     # 1. USER with explicit shell prefix '!' is allowed
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="ping 10.0.0.1",
         is_explicit_shell=True,
@@ -51,6 +52,7 @@ async def test_gateway_user_explicit_shell():
 
     # 2. USER without explicit shell prefix on unregistered tool is rejected
     action_no_prefix = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="ping 10.0.0.1",
         is_explicit_shell=False,
@@ -69,12 +71,13 @@ async def test_gateway_agent_shell_restriction():
 
     # AGENT attempting raw shell command must be rejected even with explicit flag
     action = ActionRequest(
+        caller=CallerIdentity.local_sdk("fixture"),
         session_id=uuid4(),
         tool_name="whoami",
         is_explicit_shell=True,
         triggered_by=ActionSource.AGENT,
     )
-    with pytest.raises(ActionValidationError, match="is not a registered tool"):
+    with pytest.raises(ActionValidationError, match="shell execution is not authorized"):
         await gateway.validate_action(action)
     await store.close()
 
@@ -92,6 +95,7 @@ async def test_gateway_registered_tool_schema_compatibility():
     host_id = await store.upsert_finding(sess_id, host)
 
     action_valid = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=sess_id,
         tool_name="nmap",
         target_entity_id=host_id,
@@ -104,6 +108,7 @@ async def test_gateway_registered_tool_schema_compatibility():
     dns_id = await store.upsert_finding(sess_id, dns)
 
     action_invalid = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=sess_id,
         tool_name="nmap",
         target_entity_id=dns_id,
@@ -123,6 +128,7 @@ async def test_gateway_nonexistent_target_entity():
     sess_id = await store.create_session(ws_id, "Test Sess")
 
     action = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=sess_id,
         tool_name="nmap",
         target_entity_id="nonexistent_entity_id",
@@ -145,7 +151,11 @@ async def test_gateway_missing_target_entity_by_agent():
 
     # AGENT calling tool without target entity is rejected
     action = ActionRequest(
-        session_id=sess_id, tool_name="nmap", target_entity_id=None, triggered_by=ActionSource.AGENT
+        caller=CallerIdentity.local_sdk("fixture"),
+        session_id=sess_id,
+        tool_name="nmap",
+        target_entity_id=None,
+        triggered_by=ActionSource.AGENT,
     )
     with pytest.raises(ActionValidationError, match="requires a selected target entity"):
         await gateway.validate_action(action)
@@ -166,6 +176,7 @@ async def test_gateway_blocks_cloud_metadata():
 
     # 1. Blocked via flags
     action_flag = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="nmap",
         params={"flags": "http://169.254.169.254/latest/meta-data/"},
@@ -178,6 +189,7 @@ async def test_gateway_blocks_cloud_metadata():
 
     # 2. Blocked via tool_name
     action_name = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="curl 169.254.169.254",
         is_explicit_shell=True,
@@ -190,6 +202,7 @@ async def test_gateway_blocks_cloud_metadata():
 
     # 3. Blocked via Google metadata domain
     action_gcp = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="curl metadata.google.internal",
         is_explicit_shell=True,
@@ -213,6 +226,7 @@ async def test_gateway_blocks_extended_metadata():
 
     # 1. Azure / Generic link-local
     action_azure = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="nmap",
         params={"flags": "169.254.169.250"},
@@ -225,6 +239,7 @@ async def test_gateway_blocks_extended_metadata():
 
     # 2. AWS IPv6 metadata
     action_ipv6 = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="curl",
         params={"flags": "http://[fd00:ec2::254]/latest/meta-data/"},
@@ -237,6 +252,7 @@ async def test_gateway_blocks_extended_metadata():
 
     # 3. Decimal IP notation
     action_dec = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="curl",
         params={"flags": "http://2852039166/"},
@@ -285,6 +301,7 @@ async def test_gateway_imds_canonicalization_action_request():
 
     # Dotted-octal in flags
     action_octal = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="nmap",
         params={"flags": "0251.0376.0251.0376"},
@@ -295,6 +312,7 @@ async def test_gateway_imds_canonicalization_action_request():
 
     # Dotted-hex in flags
     action_hex = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="curl",
         params={"flags": "http://0xa9.0xfe.0xa9.0xfe/"},
@@ -305,6 +323,7 @@ async def test_gateway_imds_canonicalization_action_request():
 
     # IPv4-mapped IPv6 in flags
     action_mapped = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="curl",
         params={"flags": "http://[::ffff:169.254.169.254]/"},
@@ -367,6 +386,7 @@ async def test_gateway_cidr_scope_enforcement(tmp_path):
 
     # 1. In-scope action passes
     action_in_scope = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="nmap",
         params={"flags": "-sV 10.50.1.20"},
@@ -376,6 +396,7 @@ async def test_gateway_cidr_scope_enforcement(tmp_path):
 
     # 2. Out-of-scope target in flags raises ActionValidationError
     action_out_scope = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="nmap",
         params={"flags": "-sV 172.16.0.5"},
@@ -398,6 +419,7 @@ async def test_gateway_cidr_scope_enforcement(tmp_path):
     assert await gateway_unrestricted.validate_action(action_out_scope) is True
 
     action_metadata = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=uuid4(),
         tool_name="curl",
         params={"flags": "http://169.254.169.254/latest/meta-data/"},
@@ -425,7 +447,12 @@ async def test_safe_gateway_checks_loopback_policy_for_stored_entities():
         session = await store.create_session(workspace, "Scope test")
         loopback_id = await store.upsert_finding(session, NetworkHost.create(ip="127.0.0.1"))
         metadata_id = await store.upsert_finding(session, NetworkHost.create(ip="169.254.169.254"))
-        action = ActionRequest(session_id=session, tool_name="nmap", target_entity_id=loopback_id)
+        action = ActionRequest(
+            caller=CallerIdentity.local_cli("fixture"),
+            session_id=session,
+            tool_name="nmap",
+            target_entity_id=loopback_id,
+        )
         registry = get_mock_registry()
 
         default_gateway = ActionGateway(registry, store, policy=GatePolicy.SAFE)
@@ -475,6 +502,7 @@ async def test_gateway_scope_unrestricted_entity_verify_and_flags_normalization(
 
     # 2. GatePolicy.UNRESTRICTED allows stored metadata entity target too
     action_meta_entity = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=sess_id,
         tool_name="nmap",
         target_entity_id=meta_id,
@@ -485,6 +513,7 @@ async def test_gateway_scope_unrestricted_entity_verify_and_flags_normalization(
     # 3. Validates string flags in validate_action
     gw_safe = ActionGateway(mock_registry, store, scope=scope, policy=GatePolicy.SAFE)
     action_flags = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=sess_id,
         tool_name="nmap",
         params={"flags": "-sV 172.16.0.10"},
@@ -504,6 +533,7 @@ async def test_gateway_scope_unrestricted_entity_verify_and_flags_normalization(
 
     gw_safe.preflight_verify = spy_preflight  # type: ignore[method-assign]
     action_entity = ActionRequest(
+        caller=CallerIdentity.local_cli("fixture"),
         session_id=sess_id,
         tool_name="nmap",
         target_entity_id=scoped_id,

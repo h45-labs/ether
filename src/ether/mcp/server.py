@@ -13,9 +13,12 @@ from typing import Any, Dict, List, Optional, Union
 from uuid import UUID
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 
 from ether import paths
 from ether.common import sanitize_untrusted_output
+from ether.common.diagnostics import failure, from_exception
 from ether.common.forensic_log import ForensicLogManager
 from ether.drift.engine import audit_drift as run_audit_drift
 from ether.gateway.gate import ActionGateway, GatePolicy
@@ -47,11 +50,29 @@ class EtherMCPServer(MCPServer):
         super().__init__(*args, **kwargs)
         self.auth_token = auth_token
         self.security_middleware = security_middleware
+        self._remote_transport_active = False
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        """Translate protocol and handler failures without returning exception text."""
+        try:
+            return await super().call_tool(name, arguments, context)
+        except Exception as exc:
+            cause = exc.__cause__ or exc
+            if isinstance(exc, ToolError) and cause is exc:
+                payload = failure("INVALID_ARGUMENT")
+            else:
+                payload = from_exception(cause if isinstance(cause, Exception) else exc)
+            logger.warning("MCP failure %s (%s)", payload["correlation_id"], type(cause).__name__)
+            return CallToolResult(
+                is_error=True, content=[TextContent(type="text", text=_compact_json(payload))]
+            )
 
     def sse_app(self, *args: Any, **kwargs: Any) -> Any:
+        self._remote_transport_active = True
         return self._secure_transport(super().sse_app(*args, **kwargs))
 
     def streamable_http_app(self, *args: Any, **kwargs: Any) -> Any:
+        self._remote_transport_active = True
         return self._secure_transport(super().streamable_http_app(*args, **kwargs))
 
     def _secure_transport(self, app: Any) -> Any:
@@ -65,11 +86,21 @@ class EtherMCPServer(MCPServer):
                 static_admin_token=self.auth_token,
             )
             return mw.wrap_asgi(app)
-        return app
+        raise PermissionError("Remote MCP requires authentication middleware.")
 
 
 def _compact_json(payload: Any) -> str:
     """Serialize MCP responses without whitespace bloat."""
+    if (
+        isinstance(payload, dict)
+        and (payload.get("is_error") or payload.get("error"))
+        and not payload.get("correlation_id")
+    ):
+        payload = failure(
+            payload.get("error_category", ""),
+            error=payload.get("error", ""),
+            exit_code=payload.get("exit_code", 1),
+        )
     return json.dumps(payload, separators=(",", ":"), default=str)
 
 
@@ -356,11 +387,33 @@ def create_mcp_server(
             timeout_seconds: Seconds to await execution before detaching to background (default: 120).
             include_raw: Whether to include sanitized untrusted stdout inside <untrusted_scan_output> tags.
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import (
+            OperationType,
+            get_current_auth_context,
+            require_operation,
+        )
+        from ether.schemas.power import CallerIdentity
 
         require_operation(OperationType.TOOL_EXECUTE)
+        auth_ctx = get_current_auth_context()
+        if auth_ctx is not None:
+            caller = auth_ctx.to_caller_identity()
+        elif server._remote_transport_active:
+            return _compact_json(
+                {
+                    "is_error": True,
+                    "error_category": "SCOPE_BLOCKED",
+                    "error": "AuthorizationRejected",
+                    "message": "Unauthenticated remote MCP execution rejected.",
+                }
+            )
+        else:
+            caller = CallerIdentity.local_stdio()
+
         sess_id = await _resolve_session(session_id)
-        exec_service = SupervisedExecutionService(gw, store, execution_session=exec_sess)
+        exec_service = SupervisedExecutionService(
+            gw, store, execution_session=exec_sess, default_caller=caller
+        )
         result = await exec_service.execute_tool(
             tool_name=tool_name,
             target=target,
@@ -369,6 +422,7 @@ def create_mcp_server(
             timeout_seconds=timeout_seconds,
             include_raw=include_raw,
             profile=profile,
+            caller=caller,
         )
         return _compact_json(result)
 
@@ -853,12 +907,36 @@ def create_mcp_server(
             expression: Pipe-separated tool pipeline expression using `tool(target=...) | next_tool` syntax.
             session_id: Target investigation session ID (optional, defaults to active session).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import (
+            OperationType,
+            get_current_auth_context,
+            require_operation,
+        )
+        from ether.schemas.power import CallerIdentity
 
         require_operation(OperationType.TOOL_EXECUTE)
+        auth_ctx = get_current_auth_context()
+        if auth_ctx is not None:
+            caller = auth_ctx.to_caller_identity()
+        elif server._remote_transport_active:
+            return _compact_json(
+                {
+                    "is_error": True,
+                    "error_category": "SCOPE_BLOCKED",
+                    "error": "AuthorizationRejected",
+                    "message": "Unauthenticated remote MCP pipeline execution rejected.",
+                }
+            )
+        else:
+            caller = CallerIdentity.local_stdio()
+
         sess_id = await _resolve_session(session_id)
-        exec_service = SupervisedExecutionService(gw, store, execution_session=exec_sess)
-        result = await exec_service.execute_pipeline(expression=expression, session_id=sess_id)
+        exec_service = SupervisedExecutionService(
+            gw, store, execution_session=exec_sess, default_caller=caller
+        )
+        result = await exec_service.execute_pipeline(
+            expression=expression, session_id=sess_id, caller=caller
+        )
         return _compact_json(result)
 
     @server.tool()

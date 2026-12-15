@@ -37,6 +37,7 @@ def test_get_lhost_info_socket_fallback():
             mock_s_inst = MagicMock()
             mock_s_inst.getsockname.return_value = ("192.168.1.50", 54321)
             mock_socket.return_value = mock_s_inst
+            mock_s_inst.__enter__.return_value = mock_s_inst
             ip, iface = get_lhost_info(ttl=0.0, force_refresh=True)
             assert ip == "192.168.1.50"
             assert iface == "default"

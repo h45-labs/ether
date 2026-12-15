@@ -268,3 +268,18 @@ def test_preflight_loopback_adr0012_and_no_legacy_constants():
     )
     rep_allowed = verifier_loop.verify("nmap", target="127.0.0.1")
     assert not any(i.category == "security" for i in rep_allowed.errors)
+
+
+def test_unverifiable_coroutine_dependency_blocks_preflight(monkeypatch):
+    adapter = FakeToolAdapter("fixture")
+    adapter.execution_tier = "coroutine"
+
+    def unavailable():
+        raise ImportError("private dependency details")
+
+    monkeypatch.setattr(adapter, "validate_install", unavailable)
+    verifier = PreflightVerifier(registry=FakeRegistry({"fixture": adapter}))
+    report = verifier.verify(tool_name="fixture", target="192.0.2.1")
+    assert not report.is_valid
+    assert any(issue.category == "binary" for issue in report.errors)
+    assert "private dependency" not in str(report)

@@ -32,6 +32,7 @@ async def test_action_timeline_repository(tmp_path):
 
     # 3. Retrieve event log
     events = await timeline.get_event_log(sess_id)
+    assert events.pop(0)["schema_type"] == "system.session.created"
     assert len(events) == 2
     assert events[0]["schema_type"] == "system.event"
     assert events[1]["schema_type"] == "system.session_archived"
@@ -43,6 +44,7 @@ async def test_action_timeline_repository(tmp_path):
 
     # Non-closed log should now only have the audit event
     active_events = await timeline.get_event_log(sess_id)
+    assert active_events.pop(0)["schema_type"] == "system.session.created"
     assert len(active_events) == 1
     assert active_events[0]["schema_type"] == "system.session_archived"
 
@@ -59,6 +61,7 @@ async def test_action_timeline_repository(tmp_path):
 
     # 6. Replay session history
     replayed = await timeline.replay_session_history(sess_id)
+    assert replayed.pop(0)["schema_type"] == "system.session.created"
     assert len(replayed) == 1
     assert replayed[0]["schema_type"] == "system.session_archived"
     assert replayed[0]["message"] == "Archived session"
