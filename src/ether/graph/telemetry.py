@@ -8,13 +8,13 @@ import hashlib
 import heapq
 import json
 import re
-from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union, cast
 
 from ether.common.algorithms import _ReverseStr, top_k_budget
 from ether.config import TelemetrySettings
 from ether.graph.analytics import GraphAnalyticsEngine
+from ether.graph.identity import IdentityAnchoringEngine
 from ether.graph.store import GraphStore, SessionSealedError
 from ether.schemas import vocabulary as vocab
 from ether.schemas.base import BaseFinding
@@ -566,110 +566,186 @@ class GraphTelemetryCompiler:
                 # The write guard rejected reconciliation after the session was sealed.
                 pass
 
-        nodes, edges = await self.store.get_graph(self.session_id, include_stale=True)
-        status_counts = Counter(n.get("status") or "confirmed" for n in nodes)
-        node_map = {n["id"]: n for n in nodes}
         reconciled_transitions = decay_info.get("transitions", []) if decay_info is not None else []
-        # A finding can be re-observed between reconciliation and the graph read.
-        transitions = [
-            t for t in reconciled_transitions if node_map.get(t["id"], {}).get("status") == t["to"]
-        ]
+        transition_nodes: Dict[str, Dict[str, Any]] = {}
+        added_nodes: List[Dict[str, Any]] = []
+        updated_nodes: List[Dict[str, Any]] = []
+        added_edges: List[Dict[str, Any]] = []
 
-        status_breakdown = {
-            "confirmed": status_counts.get("confirmed", 0),
-            "flapping": status_counts.get("flapping", 0),
-            "stale": status_counts.get("stale", 0),
-        }
-        transition_map = {t["id"]: t for t in transitions}
+        async with self.store.read_snapshot() as db:
+            status_counts: Dict[str, int] = {}
+            async with db.execute(
+                "SELECT status, COUNT(*) FROM nodes WHERE session_id = ? GROUP BY status",
+                (self.session_id,),
+            ) as cur:
+                for st, cnt in await cur.fetchall():
+                    key = st or "confirmed"
+                    status_counts[key] = status_counts.get(key, 0) + int(cnt)
+            status_breakdown = {
+                "confirmed": status_counts.get("confirmed", 0),
+                "flapping": status_counts.get("flapping", 0),
+                "stale": status_counts.get("stale", 0),
+            }
 
-        added_nodes = []
-        updated_nodes = []
-        added_edges = []
+            if reconciled_transitions:
+                t_ids = [t["id"] for t in reconciled_transitions]
+                for idx in range(0, len(t_ids), 500):
+                    chunk = t_ids[idx : idx + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    async with db.execute(
+                        f"SELECT id, schema_type, pik_json, data_json, status FROM nodes WHERE session_id = ? AND id IN ({placeholders})",
+                        (self.session_id, *chunk),
+                    ) as cur:
+                        for nid, schema_type, pik_json, data_json, status in await cur.fetchall():
+                            transition_nodes[nid] = {
+                                "id": nid,
+                                "schema_type": schema_type,
+                                "pik_json": pik_json,
+                                "data_json": data_json,
+                                "status": status,
+                            }
 
-        if action_id:
-            for n in nodes:
-                if n.get("action_id") == action_id:
-                    node_item = {
-                        "id": n["id"],
-                        "schema_type": n["schema_type"],
-                        "pik": json.loads(n["pik_json"]),
-                        "data": json.loads(n["data_json"]),
-                        "status": n.get("status", "confirmed"),
-                    }
-                    if n["id"] in transition_map:
-                        t = transition_map[n["id"]]
-                        node_item["new_attributes"] = {"status": t["to"]}
-                        node_item["previous_attributes"] = {"status": t["from"]}
-                    if n.get("created_action_id") == action_id:
-                        added_nodes.append(node_item)
-                    else:
-                        updated_nodes.append(node_item)
+            # A finding can be re-observed between reconciliation and the graph read.
+            transitions = [
+                t
+                for t in reconciled_transitions
+                if transition_nodes.get(t["id"], {}).get("status") == t["to"]
+            ]
+            transition_map = {t["id"]: t for t in transitions}
 
-            for e in edges:
-                if e.get("action_id") == action_id:
-                    added_edges.append(
-                        {
-                            "session_id": e.get("session_id", self.session_id),
-                            "source_id": e["source_id"],
-                            "target_id": e["target_id"],
-                            "relation_type": e.get("relation_type", "relates_to"),
+            if action_id:
+                async with db.execute(
+                    """SELECT id, schema_type, pik_json, data_json, status, created_action_id
+                       FROM nodes
+                       WHERE session_id = ? AND action_id = ?""",
+                    (self.session_id, action_id),
+                ) as cur:
+                    for (
+                        nid,
+                        schema_type,
+                        pik_json,
+                        data_json,
+                        status,
+                        created_aid,
+                    ) in await cur.fetchall():
+                        node_item: Dict[str, Any] = {
+                            "id": nid,
+                            "schema_type": schema_type,
+                            "pik": json.loads(pik_json),
+                            "data": self.store.decode_node_data(schema_type, data_json),
+                            "status": status or "confirmed",
                         }
-                    )
-        elif baseline_timestamp is not None:
-            baseline_ts = _parse_timestamp(baseline_timestamp)
-            for n in nodes:
-                created_at = _parse_timestamp(n.get("created_at"))
-                updated_at = _parse_timestamp(n.get("updated_at"))
-                node_item = {
-                    "id": n["id"],
-                    "schema_type": n["schema_type"],
-                    "pik": json.loads(n["pik_json"]),
-                    "data": json.loads(n["data_json"]),
-                    "status": n.get("status", "confirmed"),
-                }
-                if n["id"] in transition_map:
-                    t = transition_map[n["id"]]
-                    node_item["new_attributes"] = {"status": t["to"]}
-                    node_item["previous_attributes"] = {"status": t["from"]}
-                if created_at > baseline_ts:
-                    added_nodes.append(node_item)
-                elif updated_at > baseline_ts:
-                    updated_nodes.append(node_item)
+                        if nid in transition_map:
+                            t = transition_map[nid]
+                            node_item["new_attributes"] = {"status": t["to"]}
+                            node_item["previous_attributes"] = {"status": t["from"]}
+                        if created_aid == action_id:
+                            added_nodes.append(node_item)
+                        else:
+                            updated_nodes.append(node_item)
 
-            for e in edges:
-                edge_ts = _parse_timestamp(e.get("created_at") or e.get("updated_at"))
-                if edge_ts > baseline_ts:
-                    added_edges.append(
-                        {
-                            "session_id": e.get("session_id", self.session_id),
-                            "source_id": e["source_id"],
-                            "target_id": e["target_id"],
-                            "relation_type": e.get("relation_type", "relates_to"),
+                async with db.execute(
+                    """SELECT session_id, source_id, target_id, relation_type
+                       FROM edges
+                       WHERE session_id = ? AND action_id = ?""",
+                    (self.session_id, action_id),
+                ) as cur:
+                    for sess_id, src_id, tgt_id, rel_type in await cur.fetchall():
+                        added_edges.append(
+                            {
+                                "session_id": sess_id or self.session_id,
+                                "source_id": src_id,
+                                "target_id": tgt_id,
+                                "relation_type": rel_type or "relates_to",
+                            }
+                        )
+            elif baseline_timestamp is not None:
+                baseline_ts = _parse_timestamp(baseline_timestamp)
+                baseline_sqlite = datetime.fromtimestamp(baseline_ts, tz=timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+                async with db.execute(
+                    """SELECT id, schema_type, pik_json, data_json, status, created_at, updated_at
+                       FROM nodes
+                       WHERE session_id = ? AND updated_at >= ?""",
+                    (self.session_id, baseline_sqlite),
+                ) as cur:
+                    for (
+                        nid,
+                        schema_type,
+                        pik_json,
+                        data_json,
+                        status,
+                        created_raw,
+                        updated_raw,
+                    ) in await cur.fetchall():
+                        created_at = _parse_timestamp(created_raw)
+                        updated_at = _parse_timestamp(updated_raw)
+                        if created_at <= baseline_ts and updated_at <= baseline_ts:
+                            continue
+                        node_item = {
+                            "id": nid,
+                            "schema_type": schema_type,
+                            "pik": json.loads(pik_json),
+                            "data": self.store.decode_node_data(schema_type, data_json),
+                            "status": status or "confirmed",
                         }
-                    )
+                        if nid in transition_map:
+                            t = transition_map[nid]
+                            node_item["new_attributes"] = {"status": t["to"]}
+                            node_item["previous_attributes"] = {"status": t["from"]}
+                        if created_at > baseline_ts:
+                            added_nodes.append(node_item)
+                        elif updated_at > baseline_ts:
+                            updated_nodes.append(node_item)
+
+                async with db.execute(
+                    """SELECT session_id, source_id, target_id, relation_type, created_at, updated_at
+                       FROM edges
+                       WHERE session_id = ? AND COALESCE(created_at, updated_at) >= ?""",
+                    (self.session_id, baseline_sqlite),
+                ) as cur:
+                    for (
+                        sess_id,
+                        src_id,
+                        tgt_id,
+                        rel_type,
+                        created_raw,
+                        updated_raw,
+                    ) in await cur.fetchall():
+                        edge_ts = _parse_timestamp(created_raw or updated_raw)
+                        if edge_ts > baseline_ts:
+                            added_edges.append(
+                                {
+                                    "session_id": sess_id or self.session_id,
+                                    "source_id": src_id,
+                                    "target_id": tgt_id,
+                                    "relation_type": rel_type or "relates_to",
+                                }
+                            )
+
+            anchored_migrations = await IdentityAnchoringEngine.get_anchored_migrations(
+                db, self.session_id, action_id=action_id
+            )
 
         # Include nodes that underwent state transitions during this diff run
         seen_ids = {n["id"] for n in added_nodes} | {n["id"] for n in updated_nodes}
         for t in transitions:
             nid = t["id"]
             if nid not in seen_ids:
-                n = node_map[nid]
+                n = transition_nodes[nid]
                 updated_nodes.append(
                     {
                         "id": nid,
                         "schema_type": n["schema_type"],
                         "pik": json.loads(n["pik_json"]),
-                        "data": json.loads(n["data_json"]),
+                        "data": self.store.decode_node_data(n["schema_type"], n["data_json"]),
                         "status": t["to"],
                         "new_attributes": {"status": t["to"]},
                         "previous_attributes": {"status": t["from"]},
                     }
                 )
                 seen_ids.add(nid)
-
-        anchored_migrations = await self.store.get_anchored_migrations(
-            self.session_id, action_id=action_id
-        )
 
         total_delta_count = (
             len(added_nodes) + len(updated_nodes) + len(added_edges) + len(anchored_migrations)

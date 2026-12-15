@@ -103,6 +103,7 @@ class ToolAdapter(ABC):
         async def _on_stderr(chunk: str) -> None:
             await context.spool_line(chunk, is_error=True)
 
+        capture = getattr(context, "evidence_writer", None)
         async for finding in context.runner.run(
             adapter=self,
             target=target,
@@ -115,6 +116,7 @@ class ToolAdapter(ABC):
             on_output=_on_stdout,
             on_error_output=_on_stderr,
             timeout_seconds=context.timeout_seconds,
+            **({"evidence_writer": capture} if capture is not None else {}),
         ):
             yield finding
 

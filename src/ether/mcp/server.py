@@ -24,6 +24,16 @@ from ether.drift.engine import audit_drift as run_audit_drift
 from ether.gateway.gate import ActionGateway, GatePolicy
 from ether.gateway.preflight import get_tool_target_guidance
 from ether.graph.analytics import GraphAnalyticsEngine
+from ether.graph.query import (
+    MAX_QUERY_LIMIT,
+    compute_blast_radius_ids,
+    count_session_edges,
+    count_session_nodes,
+    find_shortest_path_cte,
+    query_incident_edges,
+    query_nodes_projected,
+    query_session_edges,
+)
 from ether.graph.store import GraphStore
 from ether.graph.telemetry import GraphTelemetryCompiler
 from ether.registry.registry import ToolRegistry
@@ -147,14 +157,45 @@ def create_mcp_server(
     else:
         exec_sess = gw.create_session()
 
-    async def _resolve_session(session_id: Optional[str]) -> str:
-        """Resolve target session ID from argument, default, or active sandbox."""
+    async def _authorize_and_resolve_session(
+        operation: Any,
+        session_id: Optional[str] = None,
+    ) -> tuple[Any, str]:
+        """Authorize operation against verified identity and resolve/authorize target session."""
+        from ether.mcp.security import (
+            AuthError,
+            authorize_mcp_operation,
+            authorize_session_access,
+            get_current_auth_context,
+        )
+
+        caller = authorize_mcp_operation(
+            operation,
+            remote_transport_active=server._remote_transport_active,
+            session_id=session_id,
+        )
         if session_id:
-            return session_id
+            return caller, session_id
         if default_session_id:
-            return default_session_id
+            authorize_session_access(
+                default_session_id,
+                remote_transport_active=server._remote_transport_active,
+            )
+            return caller, default_session_id
+
+        auth_ctx = get_current_auth_context()
+        if auth_ctx is not None and auth_ctx.allowed_sessions is not None:
+            if not auth_ctx.allowed_sessions:
+                raise AuthError(
+                    f"Caller '{caller.principal_id}' has no authorized sessions.",
+                    status_code=403,
+                )
+            if len(auth_ctx.allowed_sessions) == 1:
+                return caller, next(iter(auth_ctx.allowed_sessions))
+            raise AuthError("Select an authorized session explicitly.", status_code=403)
+
         _, sess_id = await store.get_or_create_default_session()
-        return sess_id
+        return caller, sess_id
 
     @server.tool()
     async def query_graph(
@@ -171,55 +212,62 @@ def create_mcp_server(
             schema_type: Filter by schema type (e.g. 'network.host', 'network.service').
             limit: Maximum number of nodes to return (default: 100).
             include_stale: Whether to include decayed stale nodes (default: False).
-            include_edges: Whether to also return all graph edges for the session (default: False).
+            include_edges: Whether to return a bounded page of session edges (default: False).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.GRAPH_QUERY)
-        sess_id = await _resolve_session(session_id)
-        if include_edges:
-            raw_nodes, edges = await store.get_graph(
-                sess_id, schema_type=schema_type, include_stale=include_stale
-            )
-        elif schema_type:
-            raw_nodes = await store.query(
-                schema_type, session_id=sess_id, include_stale=include_stale
-            )
-        else:
-            raw_nodes = await store.get_all_nodes(sess_id, include_stale=include_stale)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.GRAPH_QUERY, session_id
+        )
+        where = {"schema_type": schema_type} if schema_type else None
+        effective_limit = min(limit, MAX_QUERY_LIMIT) if limit > 0 else 0
 
-        limited_nodes: List[Dict[str, Any]] = []
-        for n in raw_nodes[:limit]:
-            try:
-                pik_data = json.loads(n.get("pik_json") or "{}")
-            except Exception:
-                pik_data = {}
-            try:
-                finding_data = json.loads(n.get("data_json") or "{}")
-            except Exception:
-                finding_data = {}
-            limited_nodes.append(
-                {
-                    "id": n["id"],
-                    "schema_type": n["schema_type"],
-                    "pik": pik_data,
-                    "data": finding_data,
-                    "status": n.get("status", "confirmed"),
-                    "action_id": n.get("action_id"),
-                    "created_at": n.get("created_at"),
-                    "updated_at": n.get("updated_at"),
-                }
+        async with store.read_snapshot() as db:
+            total_nodes = await count_session_nodes(
+                db,
+                session_id=sess_id,
+                schema_type=schema_type,
+                include_stale=include_stale,
             )
+            if effective_limit > 0:
+                limited_nodes = await query_nodes_projected(
+                    db,
+                    where=where,
+                    projection=(
+                        "id",
+                        "schema_type",
+                        "pik",
+                        "data",
+                        "status",
+                        "action_id",
+                        "created_at",
+                        "updated_at",
+                    ),
+                    limit=effective_limit,
+                    session_id=sess_id,
+                    include_stale=include_stale,
+                    decode_data=store.decode_node_data,
+                )
+            else:
+                limited_nodes = []
+
+            edges: List[Dict[str, Any]] = []
+            total_edges = 0
+            if include_edges:
+                total_edges = await count_session_edges(db, session_id=sess_id)
+                if effective_limit:
+                    edges = await query_session_edges(db, session_id=sess_id, limit=effective_limit)
 
         payload: Dict[str, Any] = {
             "session_id": sess_id,
-            "total": len(raw_nodes),
+            "total": total_nodes,
             "returned": len(limited_nodes),
             "nodes": limited_nodes,
         }
         if include_edges:
             payload["edges"] = edges
-            payload["total_edges"] = len(edges)
+            payload["total_edges"] = total_edges
+            payload["edges_omitted"] = total_edges - len(edges)
 
         return _compact_json(payload)
 
@@ -234,29 +282,44 @@ def create_mcp_server(
             entity_id: Deterministic SHA-256 node ID.
             session_id: Target session ID (optional, defaults to active session).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.GRAPH_QUERY)
-        sess_id = await _resolve_session(session_id)
-        nodes, all_edges = await store.get_graph(sess_id, include_stale=True, node_id=entity_id)
-        if not nodes:
-            return _compact_json(
-                {"error": "NotFound", "message": f"Entity '{entity_id}' not found."}
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.GRAPH_QUERY, session_id
+        )
+        async with store.read_snapshot() as db:
+            nodes = await query_nodes_projected(
+                db,
+                where={"id": entity_id},
+                projection=(
+                    "id",
+                    "schema_type",
+                    "pik",
+                    "data",
+                    "status",
+                    "action_id",
+                    "created_at",
+                    "updated_at",
+                ),
+                limit=1,
+                session_id=sess_id,
+                include_stale=True,
+                decode_data=store.decode_node_data,
+            )
+            if not nodes:
+                return _compact_json(
+                    {"error": "NotFound", "message": f"Entity '{entity_id}' not found."}
+                )
+            node = nodes[0]
+            incident_edges = await query_incident_edges(
+                db,
+                session_id=sess_id,
+                entity_id=entity_id,
+                limit=MAX_QUERY_LIMIT,
             )
 
-        node = nodes[0]
-        incident_edges = [
-            e for e in all_edges if e["source_id"] == entity_id or e["target_id"] == entity_id
-        ]
-
-        try:
-            pik_data = json.loads(node.get("pik_json") or "{}")
-        except Exception:
-            pik_data = {}
-        try:
-            finding_data = json.loads(node.get("data_json") or "{}")
-        except Exception:
-            finding_data = {}
+        pik_data = node["pik"]
+        finding_data = node["data"]
 
         return _compact_json(
             {
@@ -288,10 +351,11 @@ def create_mcp_server(
             action_id: Filter changes produced by a specific action execution run.
             baseline_timestamp: Filter changes produced since an ISO or epoch timestamp.
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.TELEMETRY_READ)
-        sess_id = await _resolve_session(session_id)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.TELEMETRY_READ, session_id
+        )
         compiler = GraphTelemetryCompiler(store, sess_id, execution_session=exec_sess)
         diff = await compiler.compute_graph_diff(
             baseline_timestamp=baseline_timestamp, action_id=action_id
@@ -315,10 +379,11 @@ def create_mcp_server(
             schema_type: Optional filter by schema type (e.g. 'vulnerability.found').
             min_score: Minimum cosine similarity score between 0.0 and 1.0 (default: 0.0).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.GRAPH_QUERY)
-        sess_id = await _resolve_session(session_id)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.GRAPH_QUERY, session_id
+        )
         results = await store.semantic_search(
             session_id=sess_id,
             query=query,
@@ -337,7 +402,7 @@ def create_mcp_server(
                     pik_data = {}
 
             finding_data = r.get("data")
-            if not finding_data and r.get("data_json"):
+            if finding_data is None and r.get("data_json"):
                 try:
                     finding_data = json.loads(r["data_json"])
                 except Exception:
@@ -390,15 +455,10 @@ def create_mcp_server(
         from ether.mcp.security import (
             OperationType,
             get_current_auth_context,
-            require_operation,
         )
-        from ether.schemas.power import CallerIdentity
 
-        require_operation(OperationType.TOOL_EXECUTE)
         auth_ctx = get_current_auth_context()
-        if auth_ctx is not None:
-            caller = auth_ctx.to_caller_identity()
-        elif server._remote_transport_active:
+        if auth_ctx is None and server._remote_transport_active:
             return _compact_json(
                 {
                     "is_error": True,
@@ -407,10 +467,10 @@ def create_mcp_server(
                     "message": "Unauthenticated remote MCP execution rejected.",
                 }
             )
-        else:
-            caller = CallerIdentity.local_stdio()
 
-        sess_id = await _resolve_session(session_id)
+        caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.TOOL_EXECUTE, session_id
+        )
         exec_service = SupervisedExecutionService(
             gw, store, execution_session=exec_sess, default_caller=caller
         )
@@ -433,9 +493,18 @@ def create_mcp_server(
         Args:
             action_id: Active action UUID string to cancel.
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import (
+            AuthError,
+            OperationType,
+            authorize_mcp_operation,
+            authorize_session_access,
+            get_current_auth_context,
+        )
 
-        require_operation(OperationType.TOOL_EXECUTE)
+        authorize_mcp_operation(
+            OperationType.TOOL_EXECUTE,
+            remote_transport_active=server._remote_transport_active,
+        )
         try:
             act_uuid = UUID(action_id)
         except Exception:
@@ -443,6 +512,20 @@ def create_mcp_server(
                 {"error": "InvalidActionId", "message": f"Invalid action UUID: '{action_id}'"}
             )
 
+        job_action = exec_sess.get_job_action(act_uuid)
+        job_session_id = getattr(job_action, "session_id", None) if job_action is not None else None
+        if job_session_id is None:
+            job = exec_sess.get_job(act_uuid)
+            job_session_id = getattr(job, "session_id", None) if job is not None else None
+        if job_session_id is not None:
+            authorize_session_access(
+                str(job_session_id),
+                remote_transport_active=server._remote_transport_active,
+            )
+
+        auth = get_current_auth_context()
+        if job_session_id is None and auth is not None and auth.allowed_sessions is not None:
+            raise AuthError("Cannot verify action ownership.", status_code=403)
         success = await exec_sess.kill_job(act_uuid)
         return _compact_json({"action_id": action_id, "aborted": success})
 
@@ -461,9 +544,12 @@ def create_mcp_server(
             produces: Filter by output finding schema (e.g. 'network.service', 'vuln.finding').
             include_profiles: Include executable preset profiles (default: True).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType, authorize_mcp_operation
 
-        require_operation(OperationType.GRAPH_QUERY)
+        authorize_mcp_operation(
+            OperationType.GRAPH_QUERY,
+            remote_transport_active=server._remote_transport_active,
+        )
         matches = reg.search_tools(
             query=query,
             accepts=accepts,
@@ -479,9 +565,12 @@ def create_mcp_server(
         Args:
             tool_name: Registered tool name (e.g. 'nmap', 'http_probe', 'nuclei').
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType, authorize_mcp_operation
 
-        require_operation(OperationType.GRAPH_QUERY)
+        authorize_mcp_operation(
+            OperationType.GRAPH_QUERY,
+            remote_transport_active=server._remote_transport_active,
+        )
         data = reg.get_tool(tool_name)
         if not data or not data.get("manifest"):
             return _compact_json(
@@ -550,13 +639,19 @@ def create_mcp_server(
             target_id: Destination target entity ID.
             session_id: Target session ID (optional, defaults to active session).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.GRAPH_QUERY)
-        sess_id = await _resolve_session(session_id)
-        nodes, edges = await store.get_graph(sess_id)
-        analytics = GraphAnalyticsEngine(nodes, edges)
-        path = analytics.find_shortest_attack_path(source_id, target_id)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.GRAPH_QUERY, session_id
+        )
+        async with store.read_snapshot() as db:
+            path = await find_shortest_path_cte(
+                db,
+                session_id=sess_id,
+                source_id=source_id,
+                target_id=target_id,
+                decode_data=store.decode_node_data,
+            )
         return _compact_json(
             {
                 "session_id": sess_id,
@@ -580,20 +675,25 @@ def create_mcp_server(
             max_depth: Maximum hops to traverse (default: 10).
             session_id: Target session ID (optional, defaults to active session).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.GRAPH_QUERY)
-        sess_id = await _resolve_session(session_id)
-        nodes, edges = await store.get_graph(sess_id)
-        analytics = GraphAnalyticsEngine(nodes, edges)
-        radius_set = analytics.calculate_blast_radius(compromised_node_id, max_depth=max_depth)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.GRAPH_QUERY, session_id
+        )
+        async with store.read_snapshot() as db:
+            radius_ids = await compute_blast_radius_ids(
+                db,
+                session_id=sess_id,
+                entity_id=compromised_node_id,
+                max_depth=max_depth,
+            )
         return _compact_json(
             {
                 "session_id": sess_id,
                 "compromised_node_id": compromised_node_id,
                 "max_depth": max_depth,
-                "total_affected": len(radius_set),
-                "affected_entity_ids": sorted(list(radius_set)),
+                "total_affected": len(radius_ids),
+                "affected_entity_ids": radius_ids,
             }
         )
 
@@ -606,11 +706,20 @@ def create_mcp_server(
         Args:
             session_id: Target session ID (optional, defaults to active session).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.GRAPH_QUERY)
-        sess_id = await _resolve_session(session_id)
-        nodes, edges = await store.get_graph(sess_id)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.GRAPH_QUERY, session_id
+        )
+        async with store.read_snapshot() as db:
+            nodes = await query_nodes_projected(
+                db,
+                projection=("id", "schema_type", "status", "pik", "data", "pik_json", "data_json"),
+                limit=MAX_QUERY_LIMIT,
+                session_id=sess_id,
+                decode_data=store.decode_node_data,
+            )
+            edges = await query_session_edges(db, session_id=sess_id, limit=MAX_QUERY_LIMIT)
         analytics = GraphAnalyticsEngine(nodes, edges)
         jewels = analytics.identify_critical_assets()
         cb = analytics.calculate_betweenness_centrality()
@@ -648,10 +757,22 @@ def create_mcp_server(
             session_id: Target session ID (for 'info').
         """
         if action == "list":
-            from ether.mcp.security import OperationType, require_operation
+            from ether.mcp.security import (
+                OperationType,
+                authorize_mcp_operation,
+                get_current_auth_context,
+            )
 
-            require_operation(OperationType.GRAPH_QUERY)
+            authorize_mcp_operation(
+                OperationType.GRAPH_QUERY,
+                remote_transport_active=server._remote_transport_active,
+            )
             all_sessions = await store.list_all_sessions()
+            auth_ctx = get_current_auth_context()
+            if auth_ctx is not None and auth_ctx.allowed_sessions is not None:
+                all_sessions = [
+                    s for s in all_sessions if str(s.get("id")) in auth_ctx.allowed_sessions
+                ]
             return _compact_json(
                 {
                     "total": len(all_sessions),
@@ -659,9 +780,23 @@ def create_mcp_server(
                 }
             )
         elif action == "create":
-            from ether.mcp.security import OperationType, require_operation
+            from ether.mcp.security import (
+                AuthError,
+                OperationType,
+                authorize_mcp_operation,
+                get_current_auth_context,
+            )
 
-            require_operation(OperationType.SESSION_MUTATE)
+            authorize_mcp_operation(
+                OperationType.SESSION_MUTATE,
+                remote_transport_active=server._remote_transport_active,
+            )
+            auth_ctx = get_current_auth_context()
+            if auth_ctx is not None and auth_ctx.allowed_sessions is not None:
+                raise AuthError(
+                    "Session-scoped caller cannot create new sessions.",
+                    status_code=403,
+                )
             sess_name = name or "agent-session"
             workspaces = await store.list_workspaces()
             if workspaces:
@@ -678,17 +813,19 @@ def create_mcp_server(
                 }
             )
         elif action == "info":
-            from ether.mcp.security import OperationType, require_operation
+            from ether.mcp.security import OperationType
 
-            require_operation(OperationType.GRAPH_QUERY)
-            sess_id = await _resolve_session(session_id)
+            _caller, sess_id = await _authorize_and_resolve_session(
+                OperationType.GRAPH_QUERY, session_id
+            )
             sess_data = await store.get_session(sess_id)
-            nodes = await store.get_all_nodes(sess_id)
+            async with store.read_snapshot() as db:
+                total_nodes = await count_session_nodes(db, session_id=sess_id)
             return _compact_json(
                 {
                     "session_id": sess_id,
                     "session": sess_data,
-                    "total_nodes": len(nodes),
+                    "total_nodes": total_nodes,
                 }
             )
         else:
@@ -711,9 +848,29 @@ def create_mcp_server(
             action_id: Action UUID to inspect.
             tail_lines: Number of trailing log lines to return (default: 50).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import (
+            AuthError,
+            OperationType,
+            authorize_mcp_operation,
+            authorize_session_access,
+            get_current_auth_context,
+        )
 
-        require_operation(OperationType.TELEMETRY_READ)
+        authorize_mcp_operation(
+            OperationType.TELEMETRY_READ,
+            remote_transport_active=server._remote_transport_active,
+            session_id=session_id,
+        )
+        auth_ctx = get_current_auth_context()
+        if session_id:
+            scoped_sessions: Optional[List[str]] = [session_id]
+        elif auth_ctx is not None and auth_ctx.allowed_sessions is not None:
+            if not auth_ctx.allowed_sessions:
+                raise AuthError("Caller has no authorized sessions.", status_code=403)
+            scoped_sessions = sorted(auth_ctx.allowed_sessions)
+        else:
+            scoped_sessions = None
+
         if not action_id or not re.fullmatch(r"[A-Za-z0-9_-]+", action_id):
             return _compact_json(
                 {
@@ -727,22 +884,32 @@ def create_mcp_server(
         except Exception:
             act_uuid = None
 
-        log_lines: List[str] = []
+        job_session_id = None
         if act_uuid:
+            job_action = exec_sess.get_job_action(act_uuid)
+            job_session_id = (
+                getattr(job_action, "session_id", None) if job_action is not None else None
+            )
+            if job_session_id is None:
+                job = exec_sess.get_job(act_uuid)
+                job_session_id = getattr(job, "session_id", None) if job is not None else None
+            if job_session_id is not None:
+                authorize_session_access(
+                    str(job_session_id),
+                    remote_transport_active=server._remote_transport_active,
+                )
+                if session_id and str(job_session_id) != str(session_id):
+                    raise AuthError(
+                        "Action does not belong to the requested session.",
+                        status_code=403,
+                    )
+
+        log_lines: List[str] = []
+        if act_uuid and (scoped_sessions is None or job_session_id is not None):
             try:
                 log_lines = exec_sess.get_output_history(act_uuid)
             except Exception:
                 log_lines = []
-
-        if not log_lines:
-            read_fn = getattr(ForensicLogManager, "read_action_log", None)
-            if callable(read_fn):
-                try:
-                    content = read_fn(action_id, data_dir=data_dir)
-                    if content:
-                        log_lines = content.splitlines(keepends=True)
-                except Exception:
-                    log_lines = []
 
         if not log_lines and action_id:
             log_dir = Path(paths.get_default_logs_dir(data_dir))
@@ -752,17 +919,47 @@ def create_mcp_server(
             candidates: List[Path] = []
             if sessions_root.is_dir():
                 resolved_root = sessions_root.resolve()
-                for pattern in (
-                    f"**/*_{short_id}.log",
-                    f"**/*_{short_id}.log.gz",
-                    f"**/{short_id}.log",
-                    f"**/{short_id}.log.gz",
-                    f"**/{escaped_action_id}.log",
-                    f"**/{escaped_action_id}.log.gz",
-                ):
-                    for match in sorted(sessions_root.glob(pattern)):
-                        if match.resolve().is_relative_to(resolved_root):
-                            candidates.append(match)
+                search_roots: List[Path] = []
+                if scoped_sessions is not None:
+                    for sid in scoped_sessions:
+                        if not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+                            continue
+                        cand_root = sessions_root / sid
+                        if (
+                            cand_root.is_dir()
+                            and not cand_root.is_symlink()
+                            and cand_root.resolve().parent == resolved_root
+                        ):
+                            search_roots.append(cand_root)
+                else:
+                    search_roots.append(sessions_root)
+                for search_root in search_roots:
+                    # Historical spool names contain just the first eight characters.
+                    # Only allow that fallback without a session restriction.
+                    legacy = (
+                        (
+                            f"**/*_{short_id}.log",
+                            f"**/*_{short_id}.log.gz",
+                            f"**/{short_id}.log",
+                            f"**/{short_id}.log.gz",
+                        )
+                        if scoped_sessions is None
+                        else ()
+                    )
+                    for pattern in (
+                        *legacy,
+                        f"**/*_{escaped_action_id}.log",
+                        f"**/*_{escaped_action_id}.log.gz",
+                        f"**/{escaped_action_id}.log",
+                        f"**/{escaped_action_id}.log.gz",
+                    ):
+                        for match in sorted(search_root.glob(pattern)):
+                            if (
+                                not match.is_symlink()
+                                and match.is_file()
+                                and match.resolve().is_relative_to(search_root.resolve())
+                            ):
+                                candidates.append(match)
             for candidate in candidates:
                 try:
                     if candidate.suffix == ".gz":
@@ -808,10 +1005,11 @@ def create_mcp_server(
         Args:
             session_id: Target session ID. If omitted, uses the active default session.
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.GRAPH_QUERY)
-        sess_id = await _resolve_session(session_id)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.GRAPH_QUERY, session_id
+        )
 
         beliefs = await GraphAnalyticsEngine.evaluate_and_persist(store, sess_id)
 
@@ -846,10 +1044,17 @@ def create_mcp_server(
             mode: Evaluation mode ('topology' or 'strict').
             record_findings: Whether to record AuditDrift findings into session graph.
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType, authorize_mcp_operation
 
-        require_operation(OperationType.GRAPH_QUERY)
-        sess_id = await _resolve_session(session_id)
+        if record_findings:
+            authorize_mcp_operation(
+                OperationType.SESSION_MUTATE,
+                remote_transport_active=server._remote_transport_active,
+                session_id=session_id,
+            )
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.GRAPH_QUERY, session_id
+        )
         report = await run_audit_drift(
             store,
             sess_id,
@@ -877,10 +1082,11 @@ def create_mcp_server(
             task_objective: Optional natural language objective to boost semantically relevant findings.
             selected_entity_id: Optional entity node ID to focus context variables around.
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.TELEMETRY_READ)
-        sess_id = await _resolve_session(session_id)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.TELEMETRY_READ, session_id
+        )
         compiler = GraphTelemetryCompiler(
             store,
             sess_id,
@@ -910,15 +1116,10 @@ def create_mcp_server(
         from ether.mcp.security import (
             OperationType,
             get_current_auth_context,
-            require_operation,
         )
-        from ether.schemas.power import CallerIdentity
 
-        require_operation(OperationType.TOOL_EXECUTE)
         auth_ctx = get_current_auth_context()
-        if auth_ctx is not None:
-            caller = auth_ctx.to_caller_identity()
-        elif server._remote_transport_active:
+        if auth_ctx is None and server._remote_transport_active:
             return _compact_json(
                 {
                     "is_error": True,
@@ -927,10 +1128,10 @@ def create_mcp_server(
                     "message": "Unauthenticated remote MCP pipeline execution rejected.",
                 }
             )
-        else:
-            caller = CallerIdentity.local_stdio()
 
-        sess_id = await _resolve_session(session_id)
+        caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.TOOL_EXECUTE, session_id
+        )
         exec_service = SupervisedExecutionService(
             gw, store, execution_session=exec_sess, default_caller=caller
         )
@@ -946,10 +1147,11 @@ def create_mcp_server(
         Args:
             session_id: Target session ID (optional, defaults to active session).
         """
-        from ether.mcp.security import OperationType, require_operation
+        from ether.mcp.security import OperationType
 
-        require_operation(OperationType.SESSION_MUTATE)
-        sess_id = await _resolve_session(session_id)
+        _caller, sess_id = await _authorize_and_resolve_session(
+            OperationType.SESSION_MUTATE, session_id
+        )
         is_valid, records = ForensicLogManager.verify_session_audit(sess_id, data_dir=data_dir)
         return _compact_json(
             {
@@ -963,6 +1165,12 @@ def create_mcp_server(
     @server.resource("ether://schemas")
     def resource_schemas() -> str:
         """List all normalized Pydantic finding schemas and their Primary Identity Keys (PIKs)."""
+        from ether.mcp.security import OperationType, authorize_mcp_operation
+
+        authorize_mcp_operation(
+            OperationType.GRAPH_QUERY,
+            remote_transport_active=server._remote_transport_active,
+        )
         schemas_dir = Path(__file__).resolve().parent.parent / "schemas"
         schema_entries: List[Dict[str, Any]] = []
         for file in sorted(schemas_dir.glob("*.py")):
@@ -996,6 +1204,12 @@ def create_mcp_server(
     @server.resource("ether://tools/{tool_name}/guidance")
     def resource_tool_guidance(tool_name: str) -> str:
         """Return dynamic target scope, safe sandbox, and operational guidance for a tool."""
+        from ether.mcp.security import OperationType, authorize_mcp_operation
+
+        authorize_mcp_operation(
+            OperationType.GRAPH_QUERY,
+            remote_transport_active=server._remote_transport_active,
+        )
         return get_tool_target_guidance(tool_name)
 
     @server.prompt()

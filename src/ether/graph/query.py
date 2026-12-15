@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import aiosqlite
 
@@ -283,6 +283,7 @@ def _project_node_row(
     row: aiosqlite.Row,
     requested_fields: Tuple[str, ...],
     crypto_engine: Any = None,
+    decode_data: Optional[Callable[[str, str], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     raw_dict = dict(row)
     result: Dict[str, Any] = {}
@@ -290,6 +291,9 @@ def _project_node_row(
         if field == "pik":
             result["pik"] = _parse_json_object(raw_dict.get("pik_json"))
         elif field == "data":
+            if decode_data is not None:
+                result["data"] = decode_data(raw_dict["schema_type"], raw_dict["data_json"])
+                continue
             data = _parse_json_object(raw_dict.get("data_json"))
             if crypto_engine is not None:
                 schema_type = raw_dict.get("schema_type", "")
@@ -321,13 +325,14 @@ async def query_nodes_projected(
     order_by: Sequence[Tuple[str, str]] = DEFAULT_NODE_ORDER_BY,
     include_stale: bool = False,
     crypto_engine: Any = None,
+    decode_data: Optional[Callable[[str, str], Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Execute a strict, parameterized, bounded projected query on nodes."""
     resolved_sid = _resolve_session_id(session_id, where)
     validated_limit = _validate_int_bound(limit, "limit", min_value=1, max_value=MAX_QUERY_LIMIT)
     validated_offset = _validate_int_bound(offset, "offset", min_value=0)
     requested_fields, sql_cols = _normalize_projection(
-        projection, has_crypto=crypto_engine is not None
+        projection, has_crypto=crypto_engine is not None or decode_data is not None
     )
     order_sql = _normalize_order_by(order_by)
     where_sql, params = _build_where_clause(resolved_sid, where, include_stale)
@@ -339,7 +344,7 @@ async def query_nodes_projected(
     db.row_factory = aiosqlite.Row
     async with db.execute(stmt, params) as cursor:
         rows = await cursor.fetchall()
-    return [_project_node_row(row, requested_fields, crypto_engine) for row in rows]
+    return [_project_node_row(row, requested_fields, crypto_engine, decode_data) for row in rows]
 
 
 async def traverse_edges_cte(
@@ -482,3 +487,338 @@ async def traverse_edges_cte(
     async with db.execute(stmt, params) as cursor:
         rows = await cursor.fetchall()
     return [dict(row) for row in rows]
+
+
+async def count_session_nodes(
+    db: aiosqlite.Connection,
+    *,
+    session_id: str,
+    schema_type: Optional[str] = None,
+    include_stale: bool = False,
+) -> int:
+    """Count nodes in a session without loading node payloads."""
+    _validate_non_empty_str(session_id, "session_id")
+    conditions = ["session_id = ?"]
+    params: List[Any] = [session_id]
+    if not include_stale:
+        conditions.append("status != 'stale'")
+    if schema_type is not None:
+        _validate_non_empty_str(schema_type, "schema_type")
+        conditions.append("schema_type = ?")
+        params.append(schema_type)
+    stmt = f"SELECT COUNT(*) FROM nodes WHERE {' AND '.join(conditions)}"
+    async with db.execute(stmt, params) as cursor:
+        row = await cursor.fetchone()
+    return int(row[0]) if row else 0
+
+
+async def count_nodes_by_schema_type(
+    db: aiosqlite.Connection,
+    *,
+    session_id: str,
+    include_stale: bool = False,
+) -> Dict[str, int]:
+    """Count session nodes grouped by schema_type in SQL."""
+    _validate_non_empty_str(session_id, "session_id")
+    conditions = ["session_id = ?"]
+    params: List[Any] = [session_id]
+    if not include_stale:
+        conditions.append("status != 'stale'")
+    stmt = (
+        f"SELECT schema_type, COUNT(*) FROM nodes WHERE {' AND '.join(conditions)} "
+        "GROUP BY schema_type"
+    )
+    async with db.execute(stmt, params) as cursor:
+        rows = await cursor.fetchall()
+    return {str(row[0]): int(row[1]) for row in rows}
+
+
+async def count_session_edges(
+    db: aiosqlite.Connection,
+    *,
+    session_id: str,
+) -> int:
+    """Count edges in a session without loading edge rows."""
+    _validate_non_empty_str(session_id, "session_id")
+    async with db.execute(
+        "SELECT COUNT(*) FROM edges WHERE session_id = ?", (session_id,)
+    ) as cursor:
+        row = await cursor.fetchone()
+    return int(row[0]) if row else 0
+
+
+async def query_incident_edges(
+    db: aiosqlite.Connection,
+    *,
+    session_id: str,
+    entity_id: str,
+    limit: int = DEFAULT_QUERY_LIMIT,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    """Return bounded edges incident to a single entity within a session."""
+    _validate_non_empty_str(session_id, "session_id")
+    _validate_non_empty_str(entity_id, "entity_id")
+    validated_limit = _validate_int_bound(limit, "limit", min_value=1, max_value=MAX_QUERY_LIMIT)
+    validated_offset = _validate_int_bound(offset, "offset", min_value=0)
+    stmt = (
+        "SELECT session_id, source_id, target_id, relation_type, action_id, created_at "
+        "FROM edges "
+        "WHERE session_id = ? AND (source_id = ? OR target_id = ?) "
+        "ORDER BY created_at DESC, source_id ASC, target_id ASC, relation_type ASC "
+        "LIMIT ? OFFSET ?"
+    )
+    db.row_factory = aiosqlite.Row
+    async with db.execute(
+        stmt, (session_id, entity_id, entity_id, validated_limit, validated_offset)
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def query_session_edges(
+    db: aiosqlite.Connection,
+    *,
+    session_id: str,
+    limit: int = DEFAULT_QUERY_LIMIT,
+    offset: int = 0,
+    relation_types: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Return a bounded, deterministically ordered page of session edges."""
+    _validate_non_empty_str(session_id, "session_id")
+    validated_limit = _validate_int_bound(limit, "limit", min_value=1, max_value=MAX_QUERY_LIMIT)
+    validated_offset = _validate_int_bound(offset, "offset", min_value=0)
+
+    conditions = ["session_id = ?"]
+    params: List[Any] = [session_id]
+    if relation_types is not None:
+        rel_items = _validate_str_sequence(relation_types, "relation_types")
+        placeholders = ", ".join("?" for _ in rel_items)
+        conditions.append(f"relation_type IN ({placeholders})")
+        params.extend(rel_items)
+
+    stmt = (
+        "SELECT session_id, source_id, target_id, relation_type, action_id, created_at "
+        f"FROM edges WHERE {' AND '.join(conditions)} "
+        "ORDER BY created_at DESC, source_id ASC, target_id ASC, relation_type ASC "
+        "LIMIT ? OFFSET ?"
+    )
+    params.extend([validated_limit, validated_offset])
+
+    db.row_factory = aiosqlite.Row
+    async with db.execute(stmt, params) as cursor:
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def query_nodes_paginated(
+    db: aiosqlite.Connection,
+    *,
+    session_id: str,
+    where: Optional[Mapping[str, Any]] = None,
+    projection: Optional[Sequence[str]] = None,
+    order_by: Sequence[Tuple[str, str]] = DEFAULT_NODE_ORDER_BY,
+    include_stale: bool = False,
+    crypto_engine: Any = None,
+    decode_data: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+    page_size: int = MAX_QUERY_LIMIT,
+    max_rows: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch projected session nodes using bounded SQL pages."""
+    _validate_non_empty_str(session_id, "session_id")
+    validated_page_size = _validate_int_bound(
+        page_size, "page_size", min_value=1, max_value=MAX_QUERY_LIMIT
+    )
+    if max_rows is not None and max_rows <= 0:
+        return []
+
+    results: List[Dict[str, Any]] = []
+    offset = 0
+    while True:
+        batch_limit = validated_page_size
+        if max_rows is not None:
+            remaining = max_rows - len(results)
+            if remaining <= 0:
+                break
+            batch_limit = min(batch_limit, remaining)
+        page = await query_nodes_projected(
+            db,
+            where=where,
+            projection=projection,
+            limit=batch_limit,
+            session_id=session_id,
+            offset=offset,
+            order_by=order_by,
+            include_stale=include_stale,
+            crypto_engine=crypto_engine,
+            decode_data=decode_data,
+        )
+        results.extend(page)
+        if len(page) < batch_limit:
+            break
+        offset += len(page)
+    return results
+
+
+async def find_shortest_path_cte(
+    db: aiosqlite.Connection,
+    *,
+    session_id: str,
+    source_id: str,
+    target_id: str,
+    max_depth: int = MAX_TRAVERSAL_DEPTH,
+    include_stale: bool = False,
+    crypto_engine: Any = None,
+    decode_data: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Compute shortest directed path between two nodes via a cycle-safe recursive CTE."""
+    _validate_non_empty_str(session_id, "session_id")
+    _validate_non_empty_str(source_id, "source_id")
+    _validate_non_empty_str(target_id, "target_id")
+    if _PATH_SEP in source_id or _PATH_SEP in target_id:
+        raise ValueError("Invalid node identifier")
+    validated_depth = _validate_int_bound(
+        max_depth, "max_depth", min_value=1, max_value=MAX_TRAVERSAL_DEPTH
+    )
+
+    endpoint_ids = [source_id] if source_id == target_id else [source_id, target_id]
+    endpoints = await query_nodes_projected(
+        db,
+        where={"id": endpoint_ids},
+        projection=RAW_NODE_COLUMNS + ("pik", "data"),
+        limit=len(endpoint_ids),
+        session_id=session_id,
+        include_stale=include_stale,
+        crypto_engine=crypto_engine,
+        decode_data=decode_data,
+    )
+    endpoints_by_id = {n["id"]: n for n in endpoints}
+    if source_id not in endpoints_by_id or target_id not in endpoints_by_id:
+        return None
+    if source_id == target_id:
+        return [endpoints_by_id[source_id]]
+
+    stale_filter = "" if include_stale else " AND n.status != 'stale'"
+    initial_path = f"{_PATH_SEP}{source_id}{_PATH_SEP}"
+    stmt = f"""
+    WITH RECURSIVE bfs(node_id, depth, path) AS (
+        SELECT
+            e.target_id,
+            1 AS depth,
+            ? || e.target_id || ? AS path
+        FROM edges e
+        JOIN nodes n ON n.session_id = e.session_id AND n.id = e.target_id
+        WHERE e.session_id = ?
+          AND e.source_id = ?
+          AND e.target_id != ?{stale_filter}
+        UNION ALL
+        SELECT
+            e.target_id,
+            b.depth + 1 AS depth,
+            b.path || e.target_id || ? AS path
+        FROM edges e
+        JOIN bfs b ON e.source_id = b.node_id
+        JOIN nodes n ON n.session_id = e.session_id AND n.id = e.target_id
+        WHERE e.session_id = ?
+          AND b.depth < ?{stale_filter}
+          AND instr(b.path, ? || e.target_id || ?) = 0
+    )
+    SELECT path
+    FROM bfs
+    WHERE node_id = ?
+    ORDER BY depth ASC, path ASC
+    LIMIT 1
+    """
+    params = [
+        initial_path,
+        _PATH_SEP,
+        session_id,
+        source_id,
+        source_id,
+        _PATH_SEP,
+        session_id,
+        validated_depth,
+        _PATH_SEP,
+        _PATH_SEP,
+        target_id,
+    ]
+    async with db.execute(stmt, params) as cursor:
+        row = await cursor.fetchone()
+    if not row:
+        return None
+
+    path_ids = [nid for nid in str(row[0]).split(_PATH_SEP) if nid]
+    if not path_ids:
+        return None
+
+    nodes_by_id: Dict[str, Dict[str, Any]] = {}
+    for start in range(0, len(path_ids), MAX_IN_VALUES):
+        chunk = path_ids[start : start + MAX_IN_VALUES]
+        fetched = await query_nodes_projected(
+            db,
+            where={"id": chunk},
+            projection=RAW_NODE_COLUMNS + ("pik", "data"),
+            limit=len(chunk),
+            session_id=session_id,
+            include_stale=include_stale,
+            crypto_engine=crypto_engine,
+            decode_data=decode_data,
+        )
+        for item in fetched:
+            nodes_by_id[item["id"]] = item
+
+    if any(nid not in nodes_by_id for nid in path_ids):
+        return None
+    return [nodes_by_id[nid] for nid in path_ids]
+
+
+async def compute_blast_radius_ids(
+    db: aiosqlite.Connection,
+    *,
+    session_id: str,
+    entity_id: str,
+    max_depth: int = MAX_TRAVERSAL_DEPTH,
+    include_stale: bool = False,
+) -> List[str]:
+    """Compute sorted reachable entity IDs from entity_id using bounded recursive CTE."""
+    _validate_non_empty_str(session_id, "session_id")
+    _validate_non_empty_str(entity_id, "entity_id")
+    if max_depth <= 0:
+        return []
+
+    existing = await query_nodes_projected(
+        db,
+        where={"id": entity_id},
+        projection=("id",),
+        limit=1,
+        session_id=session_id,
+        include_stale=include_stale,
+    )
+    if not existing:
+        return []
+
+    clamped_depth = min(int(max_depth), MAX_TRAVERSAL_DEPTH)
+    edges = await traverse_edges_cte(
+        db,
+        session_id=session_id,
+        start_node_id=entity_id,
+        direction="both",
+        max_depth=clamped_depth,
+        limit=MAX_QUERY_LIMIT,
+    )
+    candidate_ids = sorted({str(e["to_node_id"]) for e in edges if e.get("to_node_id")})
+    if not candidate_ids or include_stale:
+        return candidate_ids
+
+    valid_ids: List[str] = []
+    for start in range(0, len(candidate_ids), MAX_IN_VALUES):
+        chunk = candidate_ids[start : start + MAX_IN_VALUES]
+        rows = await query_nodes_projected(
+            db,
+            where={"id": chunk},
+            projection=("id",),
+            limit=len(chunk),
+            session_id=session_id,
+            include_stale=False,
+        )
+        valid_ids.extend(str(r["id"]) for r in rows)
+    return sorted(set(valid_ids))

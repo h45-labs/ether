@@ -8,6 +8,16 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import aiosqlite
 
+# Keep the predicate identical in DDL and reads so SQLite can seek directly to
+# due rows. Adaptive records need evaluation even before the ordinary deadline.
+DECAY_DEADLINE = """
+CASE WHEN instr(data_json, '"oscillations"') OR instr(data_json, '"ephemeral"')
+       OR instr(data_json, '"container"') OR instr(data_json, '"volatility"')
+     THEN 0
+     WHEN status = 'stale' THEN NULL
+     ELSE julianday(last_seen_at) + COALESCE(NULLIF(ttl_seconds, 0), 3600) / 86400.0
+END"""
+
 
 class TemporalDecayEngine:
     """Deterministically evaluates and reconciles temporal state decay for session graphs."""
@@ -41,14 +51,26 @@ class TemporalDecayEngine:
         status_updates: List[Tuple[str, str, str, str]] = []
         metadata_updates: List[Tuple[str, str, str]] = []
 
+        now_iso = now.isoformat()
         db.row_factory = aiosqlite.Row
-        cursor = await db.execute(
-            "SELECT id, status, observation_count, ttl_seconds, last_seen_at, data_json FROM nodes WHERE session_id = ?",
-            (session_id,),
-        )
-        rows = await cursor.fetchall()
 
         status_counts = {"confirmed": 0, "flapping": 0, "stale": 0, "proposed": 0}
+        count_cursor = await db.execute(
+            "SELECT status, COUNT(*) AS cnt FROM nodes WHERE session_id = ? GROUP BY status",
+            (session_id,),
+        )
+        for crow in await count_cursor.fetchall():
+            st = crow["status"] or "confirmed"
+            status_counts[st] = status_counts.get(st, 0) + int(crow["cnt"])
+
+        cursor = await db.execute(
+            f"""SELECT id, status, observation_count, ttl_seconds, last_seen_at, data_json
+               FROM nodes
+               WHERE session_id = ? AND ({DECAY_DEADLINE}) <= julianday(?) + 1.0 / 86400
+               ORDER BY id""",
+            (session_id, now_iso),
+        )
+        rows = await cursor.fetchall()
 
         for row in rows:
             nid = row["id"]
@@ -120,9 +142,8 @@ class TemporalDecayEngine:
 
             if new_status != current_status:
                 transitions.append({"id": nid, "from": current_status, "to": new_status})
+                status_counts[current_status] = max(0, status_counts.get(current_status, 0) - 1)
                 status_counts[new_status] = status_counts.get(new_status, 0) + 1
-            else:
-                status_counts[current_status] = status_counts.get(current_status, 0) + 1
 
             if new_status != current_status:
                 data_json_str = json.dumps(data) if isinstance(data, dict) else row["data_json"]

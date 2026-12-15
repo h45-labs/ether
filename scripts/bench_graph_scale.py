@@ -276,8 +276,7 @@ async def _measure_once(
             node_ids = await store.upsert_findings_batch(
                 session_id, [extra], action_id="bench-diff-action"
             )
-            node = await store.get_node(session_id, node_ids[0])
-            action_id = node["action_id"] if node else "bench-diff-action"
+            action_id = "bench-diff-action"
 
             # Exact query (indexed schema_type + session_id)
             started = time.perf_counter()
@@ -302,6 +301,17 @@ async def _measure_once(
             diff = await compiler.compute_graph_diff(action_id=action_id)
             diff_seconds = time.perf_counter() - started
             diff_bytes = len(json.dumps(diff).encode("utf-8"))
+            # An empty or overly broad result must not win the latency benchmark.
+            expected_ids = {row["id"] for row in loaded if row["action_id"] == action_id}
+            actual_ids = [row["id"] for row in diff["added_nodes"]]
+            diff_matches = (
+                diff["session_id"] == session_id
+                and diff["action_id"] == action_id
+                and node_ids[0] in expected_ids
+                and len(actual_ids) == len(expected_ids)
+                and set(actual_ids) == expected_ids
+                and not diff["updated_nodes"]
+            )
 
             # Telemetry snapshot
             snapshot_seconds: Optional[float]
@@ -357,6 +367,7 @@ async def _measure_once(
                 "ingest_per_sec": len(findings) / max(ingest_seconds, 1e-9),
                 "query_ms": query_seconds * 1000.0,
                 "load_ms": load_seconds * 1000.0,
+                "diff_matches": diff_matches,
                 "diff_ms": diff_seconds * 1000.0,
                 "diff_bytes": diff_bytes,
                 "snapshot_ms": None if snapshot_seconds is None else snapshot_seconds * 1000.0,
@@ -422,6 +433,7 @@ async def measure_workload(
                 and r["loaded_service_nodes"] == r["expected_service_nodes"]
                 for r in runs
             ),
+            "diff_matches": all(r["diff_matches"] for r in runs),
             "queried_nodes_match": all(r["queried_ids_match"] for r in runs),
             "session_isolated": all(r["isolated_session_nodes"] == 0 for r in runs),
             "integrity_ok": all(r["integrity"] == "ok" for r in runs),
@@ -468,6 +480,7 @@ def evaluate_thresholds(entries: List[Dict[str, Any]], *, enforce: bool = False)
         eq_ok = bool(
             eq.get("loaded_nodes_match")
             and eq.get("queried_nodes_match")
+            and eq.get("diff_matches")
             and eq.get("session_isolated")
             and eq.get("integrity_ok")
             and eq.get("replay_non_empty")
@@ -561,6 +574,7 @@ def run_negative_controls() -> Dict[str, Any]:
     base_eq: Dict[str, bool] = {
         "loaded_nodes_match": True,
         "queried_nodes_match": True,
+        "diff_matches": True,
         "session_isolated": True,
         "integrity_ok": True,
         "replay_non_empty": True,
@@ -583,6 +597,12 @@ def run_negative_controls() -> Dict[str, Any]:
             "excessive_rss",
             {**base_entry, "memory_mb": {"rss_ingest_delta": {"max": 75.0}}},
             "rss_delta_100k_mb",
+        ),
+        ("slow_diff", {**base_entry, "diff_ms": {"p95": 300.0}}, "diff_p95_ms"),
+        (
+            "wrong_diff",
+            {**base_entry, "equivalence": {**base_eq, "diff_matches": False}},
+            "equivalence_and_isolation",
         ),
         ("slow_query", {**base_entry, "query_ms": {"p95": 250.0}}, "query_p95_ms"),
         ("snapshot_timeout", {**base_entry, "snapshot_ms": None}, "snapshot_p95_ms"),
@@ -715,6 +735,10 @@ async def main() -> int:
     if args.json:
         print(json.dumps(report, indent=2))
 
+    if any(
+        c["metric"] == "equivalence_and_isolation" and not c["passed"] for c in evaluation["checks"]
+    ):
+        return 1
     if args.enforce and not evaluation["all_passed"]:
         return 1
     return 0

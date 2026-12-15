@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from ether.graph.crypto import CryptoEngine
+from ether.graph.query import query_nodes_paginated
 from ether.graph.store import GraphStore
 from ether.schemas.vulnerability import AuditDrift
 
@@ -63,19 +64,28 @@ def _parse_node(node_row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+async def _load_projected_non_drift_nodes(
+    store: GraphStore, session_id: str
+) -> List[Dict[str, Any]]:
+    """Fetch projected non-drift session nodes via bounded SQL pagination."""
+    async with store.read_snapshot() as db:
+        raw_nodes = await query_nodes_paginated(
+            db,
+            session_id=session_id,
+            projection=("id", "schema_type", "pik", "data"),
+            order_by=(("id", "ASC"),),
+            decode_data=store.decode_node_data,
+        )
+    return [_parse_node(n) for n in raw_nodes if n.get("schema_type") != "audit.drift"]
+
+
 async def export_baseline(
     store: GraphStore,
     session_id: str,
     out_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Export current session entity graph as a deterministic ground-truth baseline."""
-    raw_nodes = await store.get_all_nodes(session_id)
-    parsed_nodes: List[Dict[str, Any]] = []
-
-    for n in raw_nodes:
-        if n.get("schema_type") == "audit.drift":
-            continue
-        parsed_nodes.append(_parse_node(n))
+    parsed_nodes = await _load_projected_non_drift_nodes(store, session_id)
 
     # Sort nodes by id for deterministic serialization
     parsed_nodes.sort(key=lambda x: x["id"])
@@ -126,10 +136,7 @@ async def audit_drift(
     baseline_data = load_baseline(baseline)
     expected_nodes_list = [_parse_node(node) for node in baseline_data.get("nodes", [])]
 
-    raw_observed = await store.get_all_nodes(session_id)
-    observed_nodes_list = [
-        _parse_node(n) for n in raw_observed if n.get("schema_type") != "audit.drift"
-    ]
+    observed_nodes_list = await _load_projected_non_drift_nodes(store, session_id)
 
     expected_by_id = {n["id"]: n for n in expected_nodes_list}
     observed_by_id = {n["id"]: n for n in observed_nodes_list}

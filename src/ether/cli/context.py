@@ -32,6 +32,7 @@ class CliContext:
     is_json: bool
     verbose: bool
     policy: GatePolicy
+    is_quiet: bool = False
     settings: EtherSettings = field(default_factory=EtherSettings)
     caller: CallerIdentity = field(default_factory=CallerIdentity.local_cli)
 
@@ -68,6 +69,7 @@ class CliContext:
         tools_dir = settings.paths.tools_dir
 
         is_json = bool(getattr(args, "json", False))
+        is_quiet = bool(getattr(args, "quiet", False))
         verbose = bool(getattr(args, "verbose", False)) or settings.logging.debug
 
         if settings.gateway.policy == "unrestricted":
@@ -80,6 +82,7 @@ class CliContext:
             db_path=db_path,
             tools_dir=tools_dir,
             is_json=is_json,
+            is_quiet=is_quiet,
             verbose=verbose,
             policy=policy,
             settings=settings,

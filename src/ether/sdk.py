@@ -8,7 +8,11 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Union
 from ether import paths
 from ether.config import EtherSettings
 from ether.gateway.gate import ActionGateway, GatePolicy
-from ether.graph.analytics import GraphAnalyticsEngine
+from ether.graph.query import (
+    RAW_NODE_COLUMNS,
+    compute_blast_radius_ids,
+    query_nodes_paginated,
+)
 from ether.graph.store import GraphStore
 from ether.graph.telemetry import GraphTelemetryCompiler
 from ether.registry.registry import ToolRegistry
@@ -158,11 +162,24 @@ class Ether:
         """Query normalized findings from the session graph."""
         sid = session_id or self.session_id or ""
         max_rows = limit if limit is not None else self.settings.telemetry.default_query_limit
-        if schema_type:
-            rows = await self.store.query(schema_type, session_id=sid, include_stale=include_stale)
-        else:
-            rows = await self.store.get_all_nodes(sid, include_stale=include_stale)
-        return rows[:max_rows]
+        if max_rows <= 0:
+            return []
+        if not sid:
+            if not schema_type:
+                return []
+            rows = await self.store.query(schema_type, session_id=None, include_stale=include_stale)
+            return rows[:max_rows]
+        where = {"schema_type": schema_type} if schema_type else None
+        async with self.store.read_snapshot() as db:
+            return await query_nodes_paginated(
+                db,
+                session_id=sid,
+                where=where,
+                projection=RAW_NODE_COLUMNS + ("pik", "data"),
+                include_stale=include_stale,
+                decode_data=self.store.decode_node_data,
+                max_rows=max_rows,
+            )
 
     async def graph(
         self,
@@ -213,13 +230,23 @@ class Ether:
     ) -> Dict[str, Any]:
         """Compute reachable blast radius from a starting entity ID."""
         sid = session_id or self.session_id or ""
-        nodes = await self.store.get_all_nodes(sid)
-        edges = await self.store.get_all_edges(sid)
-        engine = GraphAnalyticsEngine(nodes, edges)
-        reachable = engine.calculate_blast_radius(entity_id, max_depth=max_depth)
+        if not sid:
+            return {
+                "session_id": sid,
+                "entity_id": entity_id,
+                "reachable_ids": [],
+                "count": 0,
+            }
+        async with self.store.read_snapshot() as db:
+            reachable_ids = await compute_blast_radius_ids(
+                db,
+                session_id=sid,
+                entity_id=entity_id,
+                max_depth=max_depth,
+            )
         return {
             "session_id": sid,
             "entity_id": entity_id,
-            "reachable_ids": sorted(reachable),
-            "count": len(reachable),
+            "reachable_ids": reachable_ids,
+            "count": len(reachable_ids),
         }

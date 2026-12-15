@@ -9,6 +9,15 @@ from ether.cli.context import EXIT_RUNTIME_ERROR, EXIT_SUCCESS, CliContext
 from ether.cli.formatters import print_error, print_json, print_table
 from ether.common.crypto import decrypt_bytes, encrypt_bytes
 from ether.graph.crypto import CryptoEngine
+from ether.graph.query import (
+    MAX_QUERY_LIMIT,
+    RAW_NODE_COLUMNS,
+    compute_blast_radius_ids,
+    find_shortest_path_cte,
+    query_nodes_paginated,
+    query_session_edges,
+)
+from ether.schemas import vocabulary as vocab
 from ether.schemas.base import BaseFinding
 
 _CREDENTIAL_SECRET_KEYS = frozenset(
@@ -38,12 +47,12 @@ def _mask_secret_dict(mapping: dict[str, Any]) -> dict[str, Any]:
 def _mask_credential_node(node: dict[str, Any], unmask: bool) -> dict[str, Any]:
     """Hydrate pik/data on a node dict and mask credential secrets unless unmask is True."""
     item = dict(node)
-    if "pik_json" in item and isinstance(item["pik_json"], str):
+    if "pik" not in item and isinstance(item.get("pik_json"), str):
         try:
             item["pik"] = json.loads(item["pik_json"])
         except Exception:
             pass
-    if "data_json" in item and isinstance(item["data_json"], str):
+    if "data" not in item and isinstance(item.get("data_json"), str):
         try:
             item["data"] = json.loads(item["data_json"])
         except Exception:
@@ -67,14 +76,21 @@ async def handle_graph_list_nodes(args: Any, context: CliContext) -> int:
     schema_type = getattr(args, "type", None)
     include_stale = bool(getattr(args, "include_stale", False))
     unmask = bool(getattr(args, "unmask", False))
+    limit = getattr(args, "limit", None)
+    max_rows = int(limit) if limit is not None else None
 
     async with context.open_session(args) as (store, session_id):
-        if schema_type:
-            nodes = await store.query(
-                schema_type, session_id=session_id, include_stale=include_stale
+        where = {"schema_type": schema_type} if schema_type else None
+        async with store.read_snapshot() as db:
+            nodes = await query_nodes_paginated(
+                db,
+                session_id=session_id,
+                where=where,
+                projection=RAW_NODE_COLUMNS + ("pik", "data"),
+                include_stale=include_stale,
+                decode_data=store.decode_node_data,
+                max_rows=max_rows,
             )
-        else:
-            nodes = await store.get_all_nodes(session_id, include_stale=include_stale)
 
     parsed_nodes = [_mask_credential_node(n, unmask=unmask) for n in nodes]
 
@@ -124,7 +140,9 @@ async def handle_graph_export(args: Any, context: CliContext) -> int:
             return EXIT_RUNTIME_ERROR
 
     async with context.open_store() as store:
+        # ether-allow-full-load: cold-path full session export
         nodes = await store.get_all_nodes(session_id)
+        # ether-allow-full-load: cold-path full session export
         edges = await store.get_all_edges(session_id)
 
     export_data = {
@@ -404,8 +422,6 @@ async def handle_graph_belief(args: Any, context: CliContext) -> int:
 
 async def handle_graph_attack_path(args: Any, context: CliContext) -> int:
     """Compute shortest directed attack path between two entity IDs."""
-    from ether.graph.analytics import GraphAnalyticsEngine
-
     session_id = getattr(args, "session_id", None)
     source_id = getattr(args, "source_id", None)
     target_id = getattr(args, "target_id", None)
@@ -414,11 +430,14 @@ async def handle_graph_attack_path(args: Any, context: CliContext) -> int:
         return EXIT_RUNTIME_ERROR
 
     async with context.open_store() as store:
-        nodes = await store.get_all_nodes(session_id)
-        edges = await store.get_all_edges(session_id)
-
-    analytics = GraphAnalyticsEngine(nodes, edges)
-    path = analytics.find_shortest_attack_path(source_id, target_id)
+        async with store.read_snapshot() as db:
+            path = await find_shortest_path_cte(
+                db,
+                session_id=session_id,
+                source_id=source_id,
+                target_id=target_id,
+                decode_data=store.decode_node_data,
+            )
 
     if context.is_json:
         print_json(
@@ -444,8 +463,6 @@ async def handle_graph_attack_path(args: Any, context: CliContext) -> int:
 
 async def handle_graph_blast_radius(args: Any, context: CliContext) -> int:
     """Calculate compromise blast radius for a compromised entity node."""
-    from ether.graph.analytics import GraphAnalyticsEngine
-
     session_id = getattr(args, "session_id", None)
     node_id = getattr(args, "node_id", None)
     max_depth = int(getattr(args, "max_depth", 10))
@@ -454,12 +471,13 @@ async def handle_graph_blast_radius(args: Any, context: CliContext) -> int:
         return EXIT_RUNTIME_ERROR
 
     async with context.open_store() as store:
-        nodes = await store.get_all_nodes(session_id)
-        edges = await store.get_all_edges(session_id)
-
-    analytics = GraphAnalyticsEngine(nodes, edges)
-    radius_set = analytics.calculate_blast_radius(node_id, max_depth=max_depth)
-    affected = sorted(list(radius_set))
+        async with store.read_snapshot() as db:
+            affected = await compute_blast_radius_ids(
+                db,
+                session_id=session_id,
+                entity_id=node_id,
+                max_depth=max_depth,
+            )
 
     if context.is_json:
         print_json(
@@ -490,9 +508,17 @@ async def handle_graph_crown_jewels(args: Any, context: CliContext) -> int:
         print_error("session_id is required.")
         return EXIT_RUNTIME_ERROR
 
+    critical_types = sorted({"credential.found", *vocab.VULNERABILITIES, vocab.SERVICE, vocab.HOST})
     async with context.open_store() as store:
-        nodes = await store.get_all_nodes(session_id)
-        edges = await store.get_all_edges(session_id)
+        async with store.read_snapshot() as db:
+            nodes = await query_nodes_paginated(
+                db,
+                session_id=session_id,
+                where={"schema_type": critical_types},
+                projection=("id", "schema_type", "status", "pik", "data", "pik_json", "data_json"),
+                decode_data=store.decode_node_data,
+            )
+            edges = await query_session_edges(db, session_id=session_id, limit=MAX_QUERY_LIMIT)
 
     analytics = GraphAnalyticsEngine(nodes, edges)
     jewels = analytics.identify_critical_assets()
@@ -526,7 +552,24 @@ async def handle_graph_tree(args: Any, context: CliContext) -> int:
     unmask = bool(getattr(args, "unmask", False))
 
     async with context.open_session(args) as (store, session_id):
-        nodes, edges = await store.get_graph(session_id, include_stale=include_stale)
+        async with store.read_snapshot() as db:
+            nodes = await query_nodes_paginated(
+                db,
+                session_id=session_id,
+                projection=("id", "schema_type", "status", "pik", "data", "pik_json", "data_json"),
+                include_stale=include_stale,
+                decode_data=store.decode_node_data,
+            )
+            edges: list[dict[str, Any]] = []
+            offset = 0
+            while True:
+                edge_page = await query_session_edges(
+                    db, session_id=session_id, limit=MAX_QUERY_LIMIT, offset=offset
+                )
+                edges.extend(edge_page)
+                if len(edge_page) < MAX_QUERY_LIMIT:
+                    break
+                offset += len(edge_page)
 
     parsed_nodes = [_mask_credential_node(n, unmask=unmask) for n in nodes]
 

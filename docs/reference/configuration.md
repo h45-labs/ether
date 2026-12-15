@@ -110,6 +110,7 @@ Forensic log spooling, retention, and timeline compaction settings.
 
 | Key | Default | Env Override | Description |
 | :--- | :--- | :--- | :--- |
+| `capture_evidence` | `False` | `ETHER_STORAGE__CAPTURE_EVIDENCE` | Retain separate bounded, redacted action evidence on local disk. |
 | `max_disk_mb` | `1000` | `ETHER_STORAGE__MAX_DISK_MB` | Maximum retained log disk budget in MB before pruning. |
 | `max_age_days` | `30` | `ETHER_STORAGE__MAX_AGE_DAYS` | Maximum retained log age in days. |
 | `compress_older_than_sec` | `3600.0` | `ETHER_STORAGE__COMPRESS_OLDER_THAN_SEC` | Compress raw log files older than this many seconds. |

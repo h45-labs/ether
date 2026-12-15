@@ -14,3 +14,11 @@ Prefer standard readers, then bounded declarative mappings, reusable domain read
 - #167 records source action or import, evidence location, digest, interpreter, schema, configuration and observation and interpretation times. Keep these out of entity identity.
 - #168 and #171 preserve conflicts, distinguish observed and inferred claims from verified conclusions, and retain disputed or superseded observations. Record verification criteria. Never manufacture confidence scores.
 - #173 governs evidence, revisions, normalized findings and audit metadata separately. Expiration cannot silently validate a missing input.
+
+## Capture and offline ingestion
+
+Separate capture is opt-in via `storage.capture_evidence` and defaults to false. The subprocess reader records channel data before parsing. Custom runners can provide only their spooled text. Each action has a private artifact and digest manifest. The default byte cap is 16 MiB. Retention dates describe intended lifetime. They do not schedule deletion. Digest verification checks consistency with the stored manifest and cannot authenticate a replacement of both files.
+
+Use `preview_artifact` for bounded validation of `ether.artifact.v1` JSON. The root contains a records array with schema_type, pik and data per record. An explicit ArtifactAuthContext grants artifact reads and graph writes separately. Path inputs also require allowed_roots. Untrusted inputs cannot assert verified status. Keep these grants inside the trusted host process.
+
+`ingest_artifact` commits the import manifest, observations and graph rows in one writer transaction. Duplicate imports return stored observation IDs and skip reactive callbacks. `reinterpret_artifact` checks the retained digest and stores a revision separately. A target session must be open. A missing, altered or partial input cannot prove a complete interpretation. Provenance tables are local to the database and are outside canonical replay and session exports.
