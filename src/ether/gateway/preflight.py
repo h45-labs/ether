@@ -53,19 +53,20 @@ def _check_destination_sync(
     )
 
 
-def get_tool_target_guidance(tool_name: str) -> str:
+def get_tool_target_guidance(tool_name: str, registry: Optional[Any] = None) -> str:
     """Return formatted Markdown target guidance dynamically generated for a specified security tool."""
     tool_lower = tool_name.lower()
 
     # Retrieve tool metadata and protocol theory if available in registry
     theory = ""
     description = ""
-    reg = None
+    reg = registry
     try:
-        from ether.registry.registry import ToolRegistry
+        if reg is None:
+            from ether.registry.registry import ToolRegistry
 
-        reg = ToolRegistry()
-        reg.load_tools()
+            reg = ToolRegistry()
+            reg.load_tools()
         t = reg.get_tool(tool_lower)
         if t and t.get("manifest"):
             m = t["manifest"]

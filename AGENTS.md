@@ -11,8 +11,6 @@ Inherits the Workspace Baseline ([`~/workspace/AGENTS.md`](file:///home/harsh/wo
 ## 2. Context & Knowledge Pointers
 - **Issue work:** Use [.agents/skills/ether-implement/SKILL.md](.agents/skills/ether-implement/SKILL.md) for a specific issue. Read [.agents/knowledge/issue-workflow.md](.agents/knowledge/issue-workflow.md) for dependencies, recovery and closure. Start at [#133](https://github.com/h45-labs/ether/issues/133).
 - **Accepted design vs current behavior:** Read [the decision map](docs/planning-decisions.md) for target contracts. Verify the integrated code before claiming support. Old public syntax may change with its consumers. Preserve frozen contracts, evidence and identity.
-- **Targeted Reads:** Locate symbols via `rg`/`grep`, then read bounded line ranges (`StartLine`/`EndLine`).
-- **Workspace Memory:** Run `python3 ~/.agents/skills/engineering-aggregate/scripts/agg.py inherit --compact` before modifying `ether/core`, `ether/gateway`, `ether/graph`, or `ether/registry`, and `quick-tithe` after verified changes.
 - **Disclosed Knowledge Pointers:**
   - For caller identity, authorization or termination read [.agents/knowledge/execution.md](.agents/knowledge/execution.md).
   - For capture, interpretation, provenance or retention read [.agents/knowledge/evidence.md](.agents/knowledge/evidence.md).

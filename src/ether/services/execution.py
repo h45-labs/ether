@@ -313,9 +313,10 @@ class SupervisedExecutionService:
             return from_exception(exc)
 
         # 6. Stream and await execution events (zero-copy: ExecutionSession owns the bounded ring buffer)
-        async def _await_events() -> tuple[int, Optional[str]]:
+        async def _await_events() -> tuple[int, Optional[str], Optional[float]]:
             exit_code = 0
             err_msg = None
+            duration_sec: Optional[float] = None
             async for event in self.exec_sess.subscribe(action_id):
                 if isinstance(event, ExecutionStarted):
                     pass
@@ -326,6 +327,7 @@ class SupervisedExecutionService:
                         except Exception:
                             pass
                 elif isinstance(event, ExecutionCompleted):
+                    duration_sec = getattr(event, "duration_seconds", duration_sec)
                     ev_exit = getattr(event, "exit_code", None)
                     if ev_exit is not None and ev_exit != 0:
                         exit_code = ev_exit
@@ -339,9 +341,10 @@ class SupervisedExecutionService:
                     else:
                         exit_code = 0
                 elif isinstance(event, ExecutionFailed):
+                    duration_sec = getattr(event, "duration_seconds", duration_sec)
                     exit_code = getattr(event, "exit_code", None) or 1
                     err_msg = event.error or f"Process exited with code {exit_code}"
-            return exit_code, err_msg
+            return exit_code, err_msg, duration_sec
 
         runner_obj = getattr(self.exec_sess, "runner", None)
         if wait_timeout_seconds is not None:
@@ -353,7 +356,9 @@ class SupervisedExecutionService:
             wait_deadline = float(timeout_seconds) if timeout_seconds is not None else None
 
         try:
-            exit_code, err_msg = await asyncio.wait_for(_await_events(), timeout=wait_deadline)
+            exit_code, err_msg, duration_sec = await asyncio.wait_for(
+                _await_events(), timeout=wait_deadline
+            )
             compiler = GraphTelemetryCompiler(
                 self.store, session_id, execution_session=self.exec_sess
             )
@@ -372,6 +377,7 @@ class SupervisedExecutionService:
                 "findings_count": diff.get("total_delta_count", 0),
                 "status_breakdown": diff.get("status_breakdown", {}),
                 "warnings": warnings_list,
+                "duration_seconds": round(duration_sec, 3) if duration_sec is not None else None,
                 "summary": f"Execution of {tool_name} completed with {diff['total_delta_count']} new or updated findings.",
             }
 
@@ -485,7 +491,6 @@ class SupervisedExecutionService:
                     f"Execution exceeded {wait_deadline}s deadline and is continuing in background. "
                     f"Use get_diff(action_id='{action_id}') to inspect findings."
                 ),
-                "tokens_consumed": 0,
             }
 
     def _format_preflight_rejection(self, report: Any, message: str) -> Dict[str, Any]:
