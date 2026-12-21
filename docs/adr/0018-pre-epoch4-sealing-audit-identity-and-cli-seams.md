@@ -4,7 +4,7 @@
 Accepted (Ready for Implementation)
 
 ## Context
-Following [ADR 0016](0016-architectural-assurance-zero-trust-and-adapter-redesign.md), [ADR 0017](0017-unified-config-high-velocity-adapters-and-wild-node-convergence.md), and empirical Run 6 blind AWS evaluation ([aws_scenario_report.html](../../reports/run_6/aws/aws_scenario_report.html)), four remaining **Pre-Epoch 4 Gate** items were surfaced and resolved through design review:
+Following [ADR 0016](0016-architectural-assurance-zero-trust-and-adapter-redesign.md), [ADR 0017](0017-unified-config-high-velocity-adapters-and-wild-node-convergence.md), and empirical Run 6 blind AWS evaluation ([historical observations](../benchmarks/README.md#7-historical-field-observations-aws-and-vpn)), four remaining **Pre-Epoch 4 Gate** items were surfaced and resolved through design review:
 
 1. **Forensic Sealing Trust Anchor (`ether.common.session_sealer`, `ether.graph.store`):** `GraphStore.close_session()` does not pass an external Ed25519 signing key from configuration, and `sessions.status == 'CLOSED'` in SQLite is not cryptographically bound to `seal_receipt.json` on persistent stores.
 2. **Identity Migration & Endpoint Path Disambiguation (`ether.graph.store`):** Probing multiple distinct URL paths on the same `(host_ip, port)` (e.g., `/`, `/metrics`, `/ftp`, `/rest/admin/application-configuration`) causes `GraphStore` to match all endpoints on their shared `favicon_hash`, emit false-positive `anchored_identity` migration edges, and mark earlier valid endpoints `stale`.
@@ -12,6 +12,8 @@ Following [ADR 0016](0016-architectural-assurance-zero-trust-and-adapter-redesig
 4. **Symmetric CLI Session-Binding Interface (`ether.cli.router`, `ether.cli.commands.ops`):** `ether report` only accepts an optional positional `session_id` and rejects `-s` / `--session-id`, breaking symmetry with `ether run`, `ether status`, and `ether ps`.
 
 ---
+
+The original Run 6 AWS evaluation is available at `reports/archive/run_6/aws/aws_scenario_report.html` in the local archive. Git excludes the reports directory.
 
 ## Decision
 

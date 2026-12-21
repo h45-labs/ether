@@ -4,7 +4,7 @@
 Accepted (Ready for Implementation)
 
 ## Context
-Following [ADR 0018](0018-pre-epoch4-sealing-audit-identity-and-cli-seams.md) and live Run 6 evaluations ([master_ether_evaluation_report.html](../../reports/run_6/master_ether_evaluation_report.html)), four **Epoch 3, Section 9** items were surfaced and resolved through design review:
+Following [ADR 0018](0018-pre-epoch4-sealing-audit-identity-and-cli-seams.md) and live Run 6 evaluations ([historical observations](../benchmarks/README.md#7-historical-field-observations-aws-and-vpn)), four **Epoch 3, Section 9** items were surfaced and resolved through design review:
 
 1. **First-Party Bundled Adapter Verification in `STRICT` Trust Mode (`ether.registry.loader`):** `ether doctor` and `ether run` fail out-of-the-box under default `PluginTrustMode.STRICT` (`Missing manifest SHA-256 digest for '.../manifest.toml' in STRICT mode`) because bundled `tools/*` adapters do not ship `.toml.sha256` / `.py.sig` sidecars, forcing operators to set `ETHER_PLUGIN_TRUST_MODE=dev`.
 2. **Uniform Target & Port Resolution in `TlsProbeAdapter` (`tools/tls_probe/adapter.py`):** Running `ether run tls_probe <host> --flags "-p 8443"` ignores `-p`/`--port` (and `tools/tls_probe/manifest.toml` has `[flags] allowed = []`) and connects to `:443`, failing against non-443 TLS services.
@@ -12,6 +12,8 @@ Following [ADR 0018](0018-pre-epoch4-sealing-audit-identity-and-cli-seams.md) an
 4. **Two-Stage Adaptive `NmapAdapter` Execution & Partial-Result Flushing (`tools/nmap/adapter.py`):** Combined discovery + `-sV` scans over high-latency VPN tunnels exceed the default execution timeout and return `status="running", findings_count=0` instead of streaming port discoveries first and salvaging partial XML on timeout.
 
 ---
+
+The original Run 6 evaluation summary is available at `reports/archive/run_6/master_ether_evaluation_report.html` in the local archive. Git excludes the reports directory.
 
 ## Decision
 
