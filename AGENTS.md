@@ -9,6 +9,8 @@ Inherits the Workspace Baseline ([`~/workspace/AGENTS.md`](file:///home/harsh/wo
 - **Deterministic State Machine:** Discovered entities are indexed via deterministic SHA-256 Primary Identity Keys (PIK) into an immutable, event-sourced SQLite graph.
 
 ## 2. Context & Knowledge Pointers
+- **What next?** Read live [#133](https://github.com/h45-labs/ether/issues/133) and the issue workflow below. Check open P0s and release blockers, then the index’s ordered ready leaves. Verify native blockers, recent comments, assignees, linked changes and local work before recommending one issue. Separate outstanding verification from implementation. Skip deferred #64 work unless scheduled. Give the issue link, reason, first action and completion evidence. Flag stale or inaccessible status.
+- **Downstream compatibility.** Follow [#204](https://github.com/h45-labs/ether/issues/204) for the consumer contract and [#205](https://github.com/h45-labs/ether/issues/205) for the wheel proof. Check the candidate and linked dependencies before recommending the handoff.
 - **Issue work:** Use [.agents/skills/ether-implement/SKILL.md](.agents/skills/ether-implement/SKILL.md) for a specific issue. Read [.agents/knowledge/issue-workflow.md](.agents/knowledge/issue-workflow.md) for dependencies, recovery and closure. Start at [#133](https://github.com/h45-labs/ether/issues/133).
 - **Accepted design vs current behavior:** Read [the decision map](docs/planning-decisions.md) for target contracts. Verify the integrated code before claiming support. Old public syntax may change with its consumers. Preserve frozen contracts, evidence and identity.
 - **Disclosed Knowledge Pointers:**

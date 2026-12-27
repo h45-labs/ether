@@ -6,6 +6,8 @@
 
 [Start at #133](https://github.com/h45-labs/ether/issues/133) for assignments, dependencies and clusters. This roadmap defines outcomes and evidence for completion. Read the [accepted decisions](docs/planning-decisions.md) and [delivery ADR](docs/adr/0022-issue-driven-delivery.md) for rationale. The [engineering health track](https://github.com/h45-labs/ether/issues/135) handles ongoing maintenance. [Recovery](https://github.com/h45-labs/ether/issues/136) blocks only overlapping changes.
 
+[Integration ownership](docs/adr/0023-integration-ownership.md) defines the scope of official and independently maintained tools. All executable tools require registration. Structured extraction is optional.
+
 | Milestone | Epic | Status |
 |---|---|---|
 | M1 Truth | [#24](https://github.com/h45-labs/ether/issues/24) | Active |
@@ -72,6 +74,8 @@ snapshot; at 50k it does not complete. Until that changes, "data-intensive" and
 **Stage A** covers trusted identity, bounded termination, authorization and exact argument boundaries. A denied request cannot launch. A completed request reports execution, capture, interpretation and persistence separately.
 
 **Stage B** covers registered shorthand, explicit collision handling, side-effect-free help and preview, structured errors and cross-interface verification. Update repository consumers with breaking changes. Preserve evidence, deterministic identity and frozen contracts. General process execution stays deferred.
+
+**Downstream compatibility.** [#204](https://github.com/h45-labs/ether/issues/204) verifies the public operations consumers rely on. Record that evidence in the M1.5 exit review. Then [#205](https://github.com/h45-labs/ether/issues/205) checks a built wheel against a downstream candidate before the consumer completes its migration. The candidate can be tested before it merges.
 
 M2 can proceed alongside this work. M3 can start on available capabilities. Existing security defects take priority independently of the M4 schedule.
 

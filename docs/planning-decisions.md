@@ -144,3 +144,18 @@ Accepted 2026-12-15. This record maps the design review to durable GitHub owners
 | Q97 | Keep the core lightweight, deterministic, headless and free of mandatory hosted services. | [#177](https://github.com/h45-labs/ether/issues/177) |
 | Q98 | Deliver these planning changes independently from runtime work. | [#133](https://github.com/h45-labs/ether/issues/133) |
 | Q99 | Verify coverage, linked work and remaining limitations before handoff. | [#133](https://github.com/h45-labs/ether/issues/133) · [#179](https://github.com/h45-labs/ether/issues/179) |
+
+## Integration ownership
+
+Accepted 2026-12-27 in [ADR 0023](adr/0023-integration-ownership.md). These decisions record direction. Links identify related work and constraints. The [backlog](https://github.com/h45-labs/ether/issues/64) holds unscheduled work. Filing a design or verification issue does not schedule implementation.
+
+| Decision | Accepted direction | Related work |
+| --- | --- | --- |
+| Q100 | Limit the core to deterministic terminal supervision and artifact processing. Leave API connectors to extensions. | Q97 · [#133](https://github.com/h45-labs/ether/issues/133) |
+| Q101 | Require a manifest and adapter for every executable tool. Keep structured extraction optional. Registration and permission are separate. | Q24 · [#161](https://github.com/h45-labs/ether/issues/161) · [#182](https://github.com/h45-labs/ether/issues/182) · [#198](https://github.com/h45-labs/ether/issues/198) |
+| Q102 | Keep official integrations selective. Enable independently maintained private and public integrations, with optional upstream contributions. | Q19 · [#147](https://github.com/h45-labs/ether/issues/147) |
+| Q103 | Favor tested templates and AI-assisted authoring over a dedicated no-code builder. Measure authoring effort. | [#150](https://github.com/h45-labs/ether/issues/150) · benchmark unscheduled · [#199](https://github.com/h45-labs/ether/issues/199) · [#200](https://github.com/h45-labs/ether/issues/200) |
+| Q104 | Preserve authorized evidence without requiring findings. Keep independent artifact interpretation and declarative mappings. | Q49–Q50 · [#152](https://github.com/h45-labs/ether/issues/152) |
+| Q105 | Allow optional AI interpretation plugins. Keep inferences attributable and separate from verified facts. | [#171](https://github.com/h45-labs/ether/issues/171) · plugin interface unscheduled · [#202](https://github.com/h45-labs/ether/issues/202) |
+| Q106 | Allow official, community and private registries. Users and organizations can override default official trust. | [#147](https://github.com/h45-labs/ether/issues/147) · registry distribution unscheduled · [#201](https://github.com/h45-labs/ether/issues/201) |
+| Q107 | Keep reviewed corrections local by default. Permit explicit export and opt-in contributions subject to review. | Unscheduled · [#203](https://github.com/h45-labs/ether/issues/203) |
