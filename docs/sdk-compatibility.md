@@ -16,7 +16,7 @@ Top-level exports from `ether`:
 
 ## Downstream consumer contract
 
-[Issue #204](https://github.com/h45-labs/ether/issues/204) covers the embedding behavior below. The baseline is the 0.1.5 source at [a9465ef](https://github.com/h45-labs/ether/commit/a9465ef7d9ce5b6bd9a52af6505de6f349cc9c9d) on Python 3.12. The call inventory uses consumer revision `713c457`. The SDK tests run independently of the application.
+[Issue #204](https://github.com/h45-labs/ether/issues/204) covers the embedding behavior below. The restart contract was tested with the 0.1.5 source at [ae56ad1](https://github.com/h45-labs/ether/commit/ae56ad150cab948fe4388608a901af17fe6ac5d6) on Python 3.12. Earlier builds labeled 0.1.5 can lack this method. The call inventory uses consumer revision `713c457`. The SDK tests run independently of the application.
 
 Pin the tested wheel for integration. Record its digest, Python version, imported package location and consumer revision. An editable installation can retain stale distribution metadata. A lower bound such as `ether-core>=0.1.2` gives no compatibility guarantee. Recheck this contract on each upgrade, especially across changes to [session internals](https://github.com/h45-labs/ether/issues/159) or [preflight](https://github.com/h45-labs/ether/issues/160). [#205](https://github.com/h45-labs/ether/issues/205) requires a separate clean-install check with the actual application.
 
@@ -32,7 +32,7 @@ Use `from ether import Ether, EtherSettings, GatePolicy, SupervisedExecutionServ
 | LearningSession drains callbacks and awaits a running task. PowerWorkspaceFacade subscribes tabs to output and status. | For plain text, use the shared service below. For background work, retain the returned action ID. Live output is bounded. | Consumer owns its event queue, tab state and rendering. Separate channel callbacks, terminal suspension, task handles, registering jobs and appending buffers are outside this contract. |
 | Both cancel work. PowerWorkspaceFacade stops the runner and replaces live stores. | Use `await sdk.abort(action_id)` on the owning instance. A second abort can return `aborted=False`. Exit the async context to stop outstanding work and close the store. | Consumer must open a new context when switching stores. Avoid runner access, mutating live jobs and swapping store references. |
 | Session graphs, workspace summaries, event history, notes and checkpoints | Use `sdk.query`, `sdk.graph` and the store operations below. `get_event_log(sid)` includes lifecycle events and excludes closed entries. | Consumer owns aggregation and presentation. `GraphStore.connection()` is unavailable. Database handles, row layout, direct SQL reset and internal change listeners are outside this contract. Create a new session for a fresh attempt. |
-| PowerWorkspaceFacade reads a display buffer or log file for evidence | Use the phase results and action evidence checks below. Persist the session and action IDs. | Consumer owns retention and submission. Ether must separately specify a public artifact lookup by ID across restarts if required. The live manifest lookup does not rehydrate on reopen. |
+| PowerWorkspaceFacade reads a display buffer or log file for evidence | Use the phase results and action evidence checks below. Persist the session and action IDs. | Consumer owns retention and submission. Use `sdk.recover_action_evidence` after reopening. Live job and manifest caches do not survive restart. |
 
 ### Streaming and terminal results
 
@@ -57,6 +57,25 @@ result = await service.execute_tool(
 - A completed formatter can have `findings_count=0` with phase outcomes `completed / complete / none / persisted` for process, capture, interpretation and persistence respectively. Here `none` means zero parsed findings. It cannot distinguish an empty parser from a valid empty result or prove the absence of a condition.
 - Read errors and parse errors can also yield zero findings. Check `CAPTURE_FAILED` and `INTERPRETATION_FAILED` respectively. Cancellation can leave capture incomplete. Display history and `include_raw=True` do not guarantee a complete transcript.
 - Separate evidence retention defaults off. When permitted, set `settings.storage.capture_evidence = True` before opening. While the instance is live, check both `sdk.exec_session.get_action_evidence_manifest(UUID(action_id))` for completeness and `verify_action_evidence(UUID(action_id))` on the same session for integrity. Missing, truncated or unverified artifacts must remain distinguishable from complete records.
+
+### Recovering retained evidence after restart
+
+Save the action ID string from the result together with the session ID used for execution. Authorize the caller for that session in the host before opening it. Use the original database and data directory. Capture is opt-in at execution time. Reading a retained manifest does not enable further capture.
+
+```python
+async with Ether.open(db_path=db_path, data_dir=data_dir, session_id=sid, caller=identity) as sdk:
+    manifest = await sdk.recover_action_evidence(action_id, session_id=sid)
+    if manifest is None:
+        state = "unavailable"
+    elif manifest.completeness.complete:
+        state = "complete"
+    else:
+        state = "incomplete"
+```
+
+The SDK requires the session used to open this instance and checks the caller's READ permission before lookup. Pass `session_grant` or `request_grant` to narrow access. A different session raises `PermissionError`. Gateway denial raises `ether.ActionValidationError`. Session IDs alone do not establish authority.
+
+The returned `ether.common.evidence.EvidenceManifest` has passed identity, digest and frame checks. A valid manifest can still describe interrupted or partial capture. Missing or expired evidence returns `None`. Invalid identifiers, damaged evidence and unsafe paths raise `ValueError`. Treat read failures as unavailable. Verification checks consistency and cannot authenticate a replacement of both files. Recovery never launches a tool, resumes a job or reconstructs missing output.
 
 ## In-Process Trust & Policy Model
 
