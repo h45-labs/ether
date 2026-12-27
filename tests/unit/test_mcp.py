@@ -607,16 +607,16 @@ async def test_mcp_read_action_log_from_session_dir(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_mcp_perimeter_recon_prompt_pipeline_syntax():
-    """Verify perimeter_recon prompt uses valid PipelineParser syntax."""
+async def test_mcp_perimeter_recon_prompt_preserves_target_and_compact_output_guidance():
+    """Check the target and output guidance in the goal-oriented prompt."""
     store = GraphStore(":memory:")
     await store.initialize()
     server = create_mcp_server(store)
 
     prompt = await server.get_prompt("perimeter_recon", {"target": "example.com"})
     text = "".join(m.content.text for m in prompt.messages if hasattr(m.content, "text"))
-    assert "subfinder(target=" in text
-    assert "dnspython | http_probe" in text
+    assert "example.com" in text
+    assert "get_diff" in text and "get_telemetry_snapshot" in text
 
     await store.close()
 

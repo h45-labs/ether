@@ -14,6 +14,8 @@ For engineering work, use the [issue index](https://github.com/h45-labs/ether/is
 
 ## Find Documentation by Your Goal
 
+Embedding Ether in an application? Start with the [SDK consumer contract](sdk-compatibility.md#downstream-consumer-contract).
+
 Select your persona or operational goal to jump directly to the relevant guides:
 
 ### I am building or connecting an AI Agent (Claude, Cursor, Swarms)
