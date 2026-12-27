@@ -2,13 +2,23 @@
 
 import asyncio
 import json
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
 
-from ether import Ether, EtherSettings, GatePolicy, SupervisedExecutionService
+from ether import (
+    ActionValidationError,
+    Ether,
+    EtherSettings,
+    GatePolicy,
+    SupervisedExecutionService,
+    sanitize_subprocess_env,
+)
 from ether.schemas.power import CallerIdentity, InterfaceType
 
 pytestmark = [pytest.mark.fast, pytest.mark.asyncio]
@@ -164,7 +174,7 @@ async def test_zero_findings_does_not_hide_a_failed_phase(formatter, failure):
 
 
 @pytest.mark.parametrize("explicit_abort", [True, False], ids=["abort", "context_exit"])
-async def test_stream_wait_timeout_and_teardown(formatter, explicit_abort):
+async def test_stream_wait_timeout_and_teardown(formatter, explicit_abort, tmp_path):
     context, launch = formatter
     chunks = []
     process = launch.return_value
@@ -205,3 +215,92 @@ async def test_stream_wait_timeout_and_teardown(formatter, explicit_abort):
     assert report.capture_outcome == "incomplete"
     assert not sdk.exec_session.get_action_evidence_manifest(UUID(action)).completeness.complete
     assert sdk.exec_session.get_active_jobs_count() == 0
+    async with Ether.open(
+        db_path=str(tmp_path / "store.db"),
+        data_dir=str(tmp_path),
+        tools_dir=str(tmp_path / "tools"),
+        session_id=sdk.session_id,
+    ) as reopened:
+        recovered = await reopened.recover_action_evidence(action, session_id=sdk.session_id)
+        assert not recovered.completeness.complete
+
+
+async def test_recover_zero_findings_in_fresh_interpreter(formatter, tmp_path):
+    context, _ = formatter
+    async with context as sdk:
+        result = await sdk.run("formatter", TARGET)
+        assert result["findings_count"] == 0 and not result["is_error"]
+        session = sdk.session_id
+        action = result["action_id"]
+
+    program = """
+import asyncio, sys
+from ether import Ether
+
+async def check(session, action):
+    async with Ether.open(db_path="store.db", data_dir=".", tools_dir="tools", session_id=session) as sdk:
+        manifest = await sdk.recover_action_evidence(action, session_id=session)
+        assert manifest.action_id == action and manifest.session_id == session
+        assert manifest.completeness.complete
+
+asyncio.run(check(*sys.argv[1:]))
+"""
+    await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-I", "-c", program, session, action],
+        cwd=tmp_path,
+        env=sanitize_subprocess_env({"HOME": str(tmp_path)}),
+        check=True,
+        timeout=30,
+    )
+
+
+async def test_recovery_rejects_wrong_scope_and_damaged_records(formatter, tmp_path):
+    context, launch = formatter
+    async with context as sdk:
+        session = sdk.session_id
+        other = await sdk.store.create_session(await sdk.store.create_workspace("Other"), "Other")
+        result = await sdk.run("formatter", TARGET)
+        action = result["action_id"]
+
+    async with Ether.open(
+        db_path=str(tmp_path / "store.db"),
+        data_dir=str(tmp_path),
+        tools_dir=str(tmp_path / "tools"),
+        session_id=session,
+    ) as sdk:
+        with pytest.raises(PermissionError):
+            await sdk.recover_action_evidence(action, session_id=other)
+        denied = CallerIdentity.unverified("fixture", interface=InterfaceType.SDK)
+        with pytest.raises(ActionValidationError):
+            await sdk.recover_action_evidence(action, session_id=session, caller=denied)
+        with pytest.raises(ValueError):
+            await sdk.recover_action_evidence("../invalid", session_id=session)
+        folder = tmp_path / "logs" / "sessions" / session / "evidence"
+        artifact = folder / f"{action}.evidence.jsonl"
+        artifact.write_bytes(b"damaged")
+        with pytest.raises(ValueError, match="integrity"):
+            await sdk.recover_action_evidence(action, session_id=session)
+        artifact.unlink()
+        assert await sdk.recover_action_evidence(action, session_id=session) is None
+        (folder / f"{action}.evidence.manifest.json").unlink()
+        assert await sdk.recover_action_evidence(action, session_id=session) is None
+    launch.assert_awaited_once()
+
+
+async def test_recovery_respects_expiry_without_deleting_evidence(formatter, monkeypatch):
+    context, _ = formatter
+    async with context as sdk:
+        action = (await sdk.run("formatter", TARGET))["action_id"]
+        manifest = await sdk.recover_action_evidence(action, session_id=sdk.session_id)
+        expiry = datetime.fromisoformat(manifest.retain_until)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=timezone.utc):
+                return expiry.astimezone(tz) + timedelta(seconds=1)
+
+        with monkeypatch.context() as clock:
+            clock.setattr("ether.common.evidence.datetime", Clock)
+            assert await sdk.recover_action_evidence(action, session_id=sdk.session_id) is None
+        assert await sdk.recover_action_evidence(action, session_id=sdk.session_id) == manifest

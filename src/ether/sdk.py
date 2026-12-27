@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Union
 from uuid import UUID
 
 from ether import paths
+from ether.common.evidence import EvidenceManifest, recover_evidence_manifest
 from ether.config import EtherSettings
 from ether.gateway.gate import ActionGateway, GatePolicy
 from ether.graph.query import (
@@ -38,6 +40,7 @@ class Ether:
         self.gateway = gateway
         self.settings = settings
         self.session_id = session_id
+        self._opened_session_id = session_id
         self.caller = caller or CallerIdentity.local_sdk()
         self.exec_session = gateway.create_session()
         self._service = SupervisedExecutionService(
@@ -199,6 +202,35 @@ class Ether:
             expression=expression,
             session_id=session_id or self.session_id,
             caller=caller or self.caller,
+        )
+
+    async def recover_action_evidence(
+        self,
+        action_id: str,
+        *,
+        session_id: str,
+        caller: Optional[CallerIdentity] = None,
+        session_grant: Optional[PermissionGrant] = None,
+        request_grant: Optional[PermissionGrant] = None,
+    ) -> Optional[EvidenceManifest]:
+        """Verify retained evidence for the opened session, even after restart.
+
+        Missing or expired evidence returns None. Invalid evidence raises ValueError.
+        Check manifest.completeness.complete separately before relying on the capture.
+        """
+        if not session_id or session_id != self._opened_session_id:
+            raise PermissionError("Evidence access requires the opened session")
+        await self.gateway.authorize_operation(
+            caller=caller or self.caller,
+            operation=Capability.READ,
+            session_id=session_id,
+            session_grant=session_grant,
+            request_grant=request_grant,
+        )
+        if await self.store.get_session(session_id) is None:
+            return None
+        return await asyncio.to_thread(
+            recover_evidence_manifest, session_id, action_id, self.exec_session.data_dir
         )
 
     async def query(

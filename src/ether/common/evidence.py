@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Literal, Optional, Tuple
+from uuid import UUID
 
 from ether import paths
 from ether.common.secure_memory import DEFAULT_SENSITIVE_KEYS, sanitize_text_secrets
@@ -912,7 +913,6 @@ def verify_evidence(
             errors=(f"Missing evidence manifest: {manifest_path}",),
         )
 
-    errors: List[str] = []
     try:
         manifest = load_evidence_manifest(manifest_path)
     except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
@@ -926,6 +926,48 @@ def verify_evidence(
             errors=(f"Corrupt evidence manifest: {exc}",),
         )
 
+    return _verify_loaded_manifest(manifest_path, manifest, artifact_path, expected_session_id)
+
+
+def recover_evidence_manifest(
+    session_id: str, action_id: str, data_dir: Optional[str]
+) -> Optional[EvidenceManifest]:
+    """Read one authorized, retained manifest and verify the same snapshot we return."""
+
+    key = str(UUID(action_id))
+    folder = resolve_session_evidence_dir(session_id, data_dir)
+    path = folder / f"{key}.evidence.manifest.json"
+    artifact = folder / f"{key}.evidence.jsonl"
+    if path.is_symlink() or artifact.is_symlink():
+        raise ValueError("Evidence integrity check failed")
+    if not path.is_file():
+        return None
+    try:
+        manifest = load_evidence_manifest(path)
+        if manifest.action_id != key or manifest.session_id != session_id:
+            raise ValueError("Evidence identity mismatch")
+        verification = _verify_loaded_manifest(path, manifest, artifact, session_id)
+        if not verification.manifest_valid:
+            raise ValueError("Invalid manifest")
+        retention = evaluate_manifest_retention(manifest)
+    except FileNotFoundError:
+        return None
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as exc:
+        raise ValueError("Evidence integrity check failed") from exc
+    if verification.absent or retention.expired:
+        return None
+    if not verification.valid or retention.status not in {"active", "archived"}:
+        raise ValueError("Evidence integrity check failed")
+    return manifest
+
+
+def _verify_loaded_manifest(
+    manifest_path: Path,
+    manifest: EvidenceManifest,
+    artifact_path: Optional[Path],
+    expected_session_id: Optional[str],
+) -> EvidenceVerificationResult:
+    errors: List[str] = []
     manifest_dict = manifest.to_dict()
     recorded_manifest_sha = manifest_dict.pop("manifest_sha256", "")
     recomputed_manifest_sha = _compute_bytes_sha256(_canonical_json(manifest_dict).encode("utf-8"))
